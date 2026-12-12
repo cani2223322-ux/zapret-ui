@@ -1,0 +1,23 @@
+# Зависимости и сборки
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+dist/
+build/
+*.msi
+*.apk
+*.jar
+*.log
+
+# Секреты и окружение
+.env
+.env.*
+*.key
+*.pem
+*.keystore
+*.jks
+
+# Системные и временные файлы
+.DS_Store
+Thumbs.db
+desktop.ini

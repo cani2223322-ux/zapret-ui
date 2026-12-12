@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Zapret UI</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body data-state="stopped">
+    <div class="ambient-bg" aria-hidden="true">
+      <div class="ambient-orb ambient-orb-top"></div>
+      <div class="ambient-orb ambient-orb-bottom"></div>
+    </div>
+
+    <div class="app-shell">
+      <!-- Кастомный верхний заголовок -->
+      <header id="titlebar" class="titlebar">
+        <div class="titlebar-brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+              <path
+                d="M12 3.5V11.5M16.95 6.35A7.5 7.5 0 1 1 7.05 6.35"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+              />
+            </svg>
+          </div>
+          <span class="brand-title">Zapret UI</span>
+          <span id="engineBadge" class="engine-badge hidden" title="Активный движок обхода">winws2</span>
+        </div>
+
+        <div class="titlebar-controls">
+          <button
+            id="btnTitleUpdate"
+            class="title-update-pill hidden"
+            type="button"
+            title="Доступна новая версия Zapret UI"
+          >
+            Обновление
+          </button>
+          <button
+            id="btnAbout"
+            class="win-btn"
+            type="button"
+            title="О разработчике"
+            aria-label="О разработчике"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none">
+              <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
+              <path d="M8 7.3V11" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              <circle cx="8" cy="5.1" r="0.85" fill="currentColor" />
+            </svg>
+          </button>
+          <button
+            id="btnMinimize"
+            class="win-btn"
+            type="button"
+            title="Свернуть"
+            aria-label="Свернуть окно"
+          >
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none">
+              <path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button
+            id="btnClose"
+            class="win-btn win-btn-close"
+            type="button"
+            title="Свернуть в трей"
+            aria-label="Закрыть или свернуть в трей"
+          >
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none">
+              <path
+                d="M2.5 2.5l7 7M9.5 2.5l-7 7"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Панель вкладок -->
+      <nav class="nav-tabs" role="tablist" aria-label="Разделы приложения">
+        <button class="nav-tab active" type="button" role="tab" data-tab="home" aria-selected="true">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M8 2.2V7.2M11.6 4.2A5.2 5.2 0 1 1 4.4 4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>Главная</span>
+        </button>
+        <button class="nav-tab" type="button" role="tab" data-tab="filters" aria-selected="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5h11M4.5 8h7M6.5 11.5h3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>Фильтры</span>
+        </button>
+        <button class="nav-tab" type="button" role="tab" data-tab="lists" aria-selected="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M3 4h10M3 8h10M3 12h6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <span>Списки</span>
+        </button>
+        <button class="nav-tab" type="button" role="tab" data-tab="tools" aria-selected="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path
+              d="M9.8 2.5a3.7 3.7 0 0 0-3.3 5.3L2.8 11.5a1.2 1.2 0 1 0 1.7 1.7l3.7-3.7a3.7 3.7 0 0 0 5.3-3.3l-2.1 2.1-1.9-1.9 2.1-2.1a3.7 3.7 0 0 0-1.8-1.8Z"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>Сервис</span>
+        </button>
+      </nav>
+
+      <!-- Вкладка 1: Главная -->
+      <main id="tab-home" class="main-content tab-panel active" role="tabpanel">
+        <!-- Баннер отсутствия прав администратора -->
+        <div id="adminBanner" class="admin-banner hidden" role="alert">
+          <svg class="admin-icon" viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+            <path
+              d="M10 2.5L17.5 16H2.5L10 2.5Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linejoin="round"
+            />
+            <path d="M10 7.5V11.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            <circle cx="10" cy="13.8" r="0.9" fill="currentColor" />
+          </svg>
+          <span>Запустите от имени администратора для WinDivert</span>
+        </div>
+
+        <!-- Блок 1: Главная кнопка питания -->
+        <section class="hero-section" aria-label="Управление обходом">
+          <div class="power-stage">
+            <div class="power-halo" aria-hidden="true"></div>
+            <div class="power-ring" aria-hidden="true"></div>
+            <button
+              id="powerBtn"
+              class="power-btn"
+              type="button"
+              aria-pressed="false"
+              aria-label="Включить обход"
+            >
+              <span class="power-btn-inner">
+                <svg class="power-icon" viewBox="0 0 48 48" width="44" height="44" fill="none" aria-hidden="true">
+                  <path d="M24 8V22" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" />
+                  <path
+                    d="M33.2 13.3A14.5 14.5 0 1 1 14.8 13.3"
+                    stroke="currentColor"
+                    stroke-width="3.6"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="status-readout">
+            <div class="status-title-row">
+              <span class="status-dot" aria-hidden="true"></span>
+              <h1 id="statusTitle" class="status-title">Отключено</h1>
+            </div>
+            <p id="statusSubtitle" class="status-subtitle">Нажмите на кнопку для запуска обхода</p>
+          </div>
+        </section>
+
+        <!-- Блок 2: Статус Discord и YouTube -->
+        <section class="services-section" aria-label="Статус сервисов">
+          <div class="section-header">
+            <span class="section-label">Статус сервисов</span>
+            <button
+              id="btnRefreshServices"
+              class="refresh-btn"
+              type="button"
+              title="Проверить доступность сейчас"
+            >
+              <svg class="refresh-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+                <path
+                  d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 2.5V5.5H10.5"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <span>Обновить</span>
+            </button>
+          </div>
+
+          <div class="services-grid">
+            <article id="cardDiscord" class="glass-card service-card" data-service-status="checking">
+              <div class="service-top">
+                <div class="service-icon service-icon-discord" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                    <path
+                      d="M19.27 5.33A18.1 18.1 0 0 0 14.88 4c-.19.34-.41.8-.56 1.16a16.8 16.8 0 0 0-4.64 0C9.53 4.8 9.31 4.34 9.12 4a18.1 18.1 0 0 0-4.39 1.33C1.96 9.48 1.2 13.52 1.58 17.5a18.2 18.2 0 0 0 5.38 2.71c.43-.59.82-1.22 1.15-1.88a11.7 11.7 0 0 1-1.82-.87c.15-.11.3-.23.44-.35 3.5 1.62 7.3 1.62 10.76 0 .15.12.29.24.44.35-.58.34-1.2.63-1.83.87.33.66.72 1.29 1.15 1.88a18.2 18.2 0 0 0 5.39-2.71c.45-4.62-.76-8.62-3.37-12.17ZM8.68 15.05c-1.05 0-1.91-.96-1.91-2.14s.84-2.14 1.91-2.14c1.07 0 1.92.96 1.91 2.14 0 1.18-.84 2.14-1.91 2.14Zm6.64 0c-1.05 0-1.91-.96-1.91-2.14s.84-2.14 1.91-2.14c1.07 0 1.92.96 1.91 2.14 0 1.18-.84 2.14-1.91 2.14Z"
+                    />
+                  </svg>
+                </div>
+                <span class="service-dot" aria-hidden="true"></span>
+              </div>
+              <div class="service-name">Discord</div>
+              <div class="service-meta">
+                <span id="discordStatusText" class="service-state">Проверка...</span>
+                <span id="discordLatency" class="service-ping">—</span>
+              </div>
+            </article>
+
+            <article id="cardYoutube" class="glass-card service-card" data-service-status="checking">
+              <div class="service-top">
+                <div class="service-icon service-icon-youtube" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                    <path
+                      d="M21.58 7.19a2.5 2.5 0 0 0-1.76-1.77C18.25 5 12 5 12 5s-6.25 0-7.82.42a2.5 2.5 0 0 0-1.76 1.77C2 8.76 2 12 2 12s0 3.24.42 4.81a2.5 2.5 0 0 0 1.76 1.77C5.75 19 12 19 12 19s6.25 0 7.82-.42a2.5 2.5 0 0 0 1.76-1.77C22 15.24 22 12 22 12s0-3.24-.42-4.81ZM10 15.1V8.9L15.4 12 10 15.1Z"
+                    />
+                  </svg>
+                </div>
+                <span class="service-dot" aria-hidden="true"></span>
+              </div>
+              <div class="service-name">YouTube</div>
+              <div class="service-meta">
+                <span id="youtubeStatusText" class="service-state">Проверка...</span>
+                <span id="youtubeLatency" class="service-ping">—</span>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Блок 3: Выбор стратегии и папки zapret -->
+        <section class="strategy-section" aria-label="Выбор стратегии">
+          <div class="glass-card strategy-card">
+            <div class="strategy-header">
+              <div class="strategy-title-group">
+                <span class="section-label">Стратегия обхода</span>
+                <span id="strategyCount" class="strategy-count">0</span>
+              </div>
+              <button
+                id="btnAutoTest"
+                class="autotest-btn"
+                type="button"
+                title="Автоматически проверить все стратегии и выбрать лучшую"
+              >
+                <svg class="autotest-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" aria-hidden="true">
+                  <path
+                    d="M8 1.5l1.45 3.85L13.3 6.8l-3.85 1.45L8 12.1l-1.45-3.85L2.7 6.8l3.85-1.45L8 1.5Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span id="btnAutoTestLabel">Автоподбор</span>
+              </button>
+            </div>
+
+            <div class="dropdown" id="strategyDropdown">
+              <button
+                id="strategyTrigger"
+                class="dropdown-trigger"
+                type="button"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                disabled
+              >
+                <span id="strategyLabel" class="dropdown-value">Сначала выберите папку zapret</span>
+                <svg class="dropdown-chevron" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <path
+                    d="M4 6l4 4 4-4"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+
+              <ul
+                id="strategyMenu"
+                class="dropdown-menu hidden"
+                role="listbox"
+                aria-label="Список стратегий"
+              ></ul>
+            </div>
+
+            <div id="autotestBar" class="autotest-bar hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="autotestFill" class="autotest-fill"></div>
+              <div class="autotest-bar-content">
+                <span id="autotestCurrent" class="autotest-current">Подготовка...</span>
+                <span id="autotestStats" class="autotest-stats">0 / 0</span>
+              </div>
+            </div>
+
+            <div class="folder-row">
+              <div class="folder-info">
+                <svg class="folder-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                  <path
+                    d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.3 1.5h5.2A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"
+                    stroke="currentColor"
+                    stroke-width="1.3"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span id="folderPath" class="folder-path" title="">Встроенные стратегии</span>
+              </div>
+              <div class="folder-actions">
+                <button id="btnUseBundled" class="folder-btn folder-btn-accent hidden" type="button" title="Вернуться на встроенные стратегии">
+                  Встроенные
+                </button>
+                <button id="btnPickFolder" class="folder-btn" type="button">Своя папка</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Вкладка 2: Фильтры и режимы -->
+      <section id="tab-filters" class="tab-panel scroll-panel" role="tabpanel">
+        <div class="panel-stack">
+          <div class="glass-card filter-card">
+            <div class="filter-head">
+              <div>
+                <div class="filter-title">Game Filter</div>
+                <div class="filter-desc">Обход игровых портов 1024–65535 (отключите, если лагают игры)</div>
+              </div>
+            </div>
+            <div class="segmented" data-filter-group="game">
+              <button class="seg-btn" type="button" data-value="disabled">Выкл</button>
+              <button class="seg-btn" type="button" data-value="tcp">TCP</button>
+              <button class="seg-btn" type="button" data-value="udp">UDP</button>
+              <button class="seg-btn" type="button" data-value="all">Все</button>
+            </div>
+          </div>
+
+          <div class="glass-card filter-card">
+            <div class="filter-head">
+              <div>
+                <div class="filter-title">IPSet Filter</div>
+                <div class="filter-desc">Фильтрация по списку подсетей (none — если ломаются сайты)</div>
+              </div>
+            </div>
+            <div class="segmented" data-filter-group="ipset">
+              <button class="seg-btn" type="button" data-value="none">Выкл (none)</button>
+              <button class="seg-btn" type="button" data-value="loaded">Список</button>
+              <button class="seg-btn" type="button" data-value="any">Любой (any)</button>
+            </div>
+          </div>
+
+          <div class="glass-card filter-card">
+            <div class="filter-head">
+              <div>
+                <div class="filter-title">YouTube WS Mode</div>
+                <div class="filter-desc">Профиль ускорения видео googlevideo (zapret 2.0)</div>
+              </div>
+            </div>
+            <div class="segmented" data-filter-group="ytws">
+              <button class="seg-btn" type="button" data-value="disabled">Выкл</button>
+              <button class="seg-btn" type="button" data-value="ws-disorder">disorder</button>
+              <button class="seg-btn" type="button" data-value="ws-disorder2">disorder2</button>
+              <button class="seg-btn" type="button" data-value="ws-fake">fake</button>
+            </div>
+          </div>
+
+          <div class="glass-card filter-card">
+            <div class="filter-head">
+              <div>
+                <div class="filter-title">Замена фейков UDP</div>
+                <div class="filter-desc">Бинарные шаблоны пакетов из папки bin\</div>
+              </div>
+            </div>
+            <div class="fake-grid">
+              <label class="fake-field">
+                <span class="fake-label">Discord UDP (голос)</span>
+                <select id="selectDiscordFake" class="native-select"></select>
+              </label>
+              <label class="fake-field">
+                <span class="fake-label">GameFilter UDP</span>
+                <select id="selectGameFake" class="native-select"></select>
+              </label>
+            </div>
+          </div>
+
+          <div class="glass-card filter-card tray-setting-row">
+            <div>
+              <div class="filter-title">Сворачивать в трей</div>
+              <div class="filter-desc">При нажатии «×» прятать окно в системный трей</div>
+            </div>
+            <label class="switch">
+              <input id="toggleMinimizeToTray" type="checkbox" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- Вкладка 3: Редактор списков -->
+      <section id="tab-lists" class="tab-panel lists-panel" role="tabpanel">
+        <div class="segmented segmented-lists" id="listKindTabs">
+          <button class="seg-btn active" type="button" data-kind="general">Свои домены</button>
+          <button class="seg-btn" type="button" data-kind="exclude">Исключения</button>
+          <button class="seg-btn" type="button" data-kind="ipset_exclude">Исключения IP</button>
+        </div>
+
+        <form id="quickAddForm" class="quick-add-row">
+          <input
+            id="quickAddInput"
+            class="glass-input"
+            type="text"
+            placeholder="Добавить домен, напр. chatgpt.com"
+            autocomplete="off"
+          />
+          <button id="btnQuickAdd" class="action-btn action-btn-accent" type="submit">Добавить</button>
+        </form>
+
+        <div class="glass-card editor-card">
+          <div class="editor-top">
+            <span id="listFileName" class="editor-filename">list-general-user.txt</span>
+            <span id="listEntryCount" class="editor-count">0 записей</span>
+          </div>
+          <textarea
+            id="listEditor"
+            class="list-textarea"
+            spellcheck="false"
+            placeholder="По одному домену или подсети на строку..."
+          ></textarea>
+          <div class="editor-footer">
+            <span class="editor-hint">Изменения применяются сразу</span>
+            <button id="btnSaveList" class="action-btn action-btn-accent" type="button">Сохранить</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Вкладка 4: Диагностика и обновления -->
+      <section id="tab-tools" class="tab-panel scroll-panel" role="tabpanel">
+        <div class="panel-stack">
+          <!-- Автообновление Zapret UI -->
+          <div class="glass-card tool-card">
+            <div class="tool-head">
+              <div>
+                <div class="filter-title">Обновление Zapret UI</div>
+                <div id="appVersionText" class="filter-desc">cani2223322-ux/zapret-ui • v0.3.0</div>
+              </div>
+              <span id="appUpdateBadge" class="mini-badge hidden">Есть новая</span>
+            </div>
+            <div class="tool-actions">
+              <button id="btnCheckAppUpdate" class="action-btn" type="button">Проверить</button>
+              <button id="btnInstallAppUpdate" class="action-btn action-btn-accent hidden" type="button">Установить</button>
+              <button id="btnOpenAppRepo" class="action-btn" type="button">GitHub</button>
+            </div>
+            <div id="appUpdateStatusMsg" class="tool-status hidden"></div>
+          </div>
+
+          <!-- Обновления стратегий GitHub -->
+          <div class="glass-card tool-card">
+            <div class="tool-head">
+              <div>
+                <div class="filter-title">Обновление стратегий Zapret</div>
+                <div id="updateVersionText" class="filter-desc">Flowseal/zapret-discord-youtube • v2.0.0</div>
+              </div>
+              <span id="updateBadge" class="mini-badge hidden">Есть новая</span>
+            </div>
+            <div class="tool-actions">
+              <button id="btnCheckUpdate" class="action-btn" type="button">Проверить</button>
+              <button id="btnUpdateZapret" class="action-btn action-btn-accent" type="button">Обновить пакет</button>
+              <button id="btnUpdateIpset" class="action-btn" type="button">Обновить IPSet</button>
+            </div>
+            <div id="updateStatusMsg" class="tool-status hidden"></div>
+          </div>
+
+          <!-- Диагностика -->
+          <div class="glass-card tool-card">
+            <div class="tool-head">
+              <div>
+                <div class="filter-title">Диагностика системы</div>
+                <div class="filter-desc">Проверка драйвера, прокси и конфликтного софта</div>
+              </div>
+              <div class="tool-head-btns">
+                <button id="btnCopyDiag" class="action-btn hidden" type="button" title="Скопировать отчёт для отправки">Копировать</button>
+                <button id="btnRunDiag" class="action-btn action-btn-accent" type="button">Проверить</button>
+              </div>
+            </div>
+            <div id="diagList" class="diag-list">
+              <div class="diag-empty">Нажмите «Проверить» для сканирования системы</div>
+            </div>
+          </div>
+
+          <!-- Обслуживание -->
+          <div class="glass-card tool-card">
+            <div class="tool-head">
+              <div>
+                <div class="filter-title">Кэш Discord</div>
+                <div class="filter-desc">Помогает, если Discord зависает на «Checking for updates»</div>
+              </div>
+              <button id="btnClearDiscord" class="action-btn action-btn-danger" type="button">Очистить</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Модальное меню «О разработчике» -->
+    <div id="aboutModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="aboutTitle">
+      <div class="glass-card modal-card">
+        <div class="modal-header">
+          <div class="modal-brand">
+            <div class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+                <path
+                  d="M12 3.5V11.5M16.95 6.35A7.5 7.5 0 1 1 7.05 6.35"
+                  stroke="currentColor"
+                  stroke-width="2.2"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </div>
+            <div>
+              <h2 id="aboutTitle" class="modal-title">Zapret UI</h2>
+              <div id="aboutVersion" class="modal-subtitle">Версия v0.3.0 • Windows (Tauri)</div>
+            </div>
+          </div>
+          <button id="btnCloseAbout" class="win-btn" type="button" aria-label="Закрыть окно">
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none">
+              <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="about-section">
+          <div class="about-label">Разработчик Zapret UI</div>
+          <div class="about-author">cani2223322-ux</div>
+          <div class="about-links">
+            <button
+              class="link-btn"
+              type="button"
+              data-external-url="https://github.com/cani2223322-ux"
+            >
+              <span>Профиль GitHub</span>
+              <span class="link-arrow">↗</span>
+            </button>
+            <button
+              class="link-btn link-btn-accent"
+              type="button"
+              data-external-url="https://github.com/cani2223322-ux/zapret-ui"
+            >
+              <span>Репозиторий Zapret UI</span>
+              <span class="link-arrow">↗</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="about-section">
+          <div class="about-label">На базе проектов Zapret</div>
+          <div class="about-links about-links-col">
+            <button
+              class="link-btn"
+              type="button"
+              data-external-url="https://github.com/Flowseal/zapret-discord-youtube"
+            >
+              <span class="link-stack">
+                <strong>Flowseal / zapret-discord-youtube</strong>
+                <small>Стратегии обхода для Discord и YouTube</small>
+              </span>
+              <span class="link-arrow">↗</span>
+            </button>
+            <button
+              class="link-btn"
+              type="button"
+              data-external-url="https://github.com/bol-van/zapret"
+            >
+              <span class="link-stack">
+                <strong>bol-van / zapret</strong>
+                <small>Оригинальное ядро DPI-обхода (winws2)</small>
+              </span>
+              <span class="link-arrow">↗</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="btnAboutCheckUpdate" class="action-btn action-btn-accent" type="button">
+            Проверить обновления
+          </button>
+          <button id="btnAboutOk" class="action-btn" type="button">Закрыть</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
