@@ -1,9 +1,15 @@
-use crate::bundled::ensure_default_user_lists;
+use crate::bundled::{ensure_default_user_lists, BUNDLED_VERSION};
+use crate::config::validate_zapret_dir;
+use crate::integrity::{
+    inspect_integrity, save_updated_dir_hashes, sha256_bytes_hex, sha256_file_hex,
+    verify_release_signature, verify_windivert_driver,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -13,8 +19,12 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const GITHUB_RELEASE_API: &str =
     "https://api.github.com/repos/Flowseal/zapret-discord-youtube/releases/latest";
+const FLOWSEAL_DOWNLOAD_PREFIX: &str =
+    "https://github.com/Flowseal/zapret-discord-youtube/releases/download/";
 const APP_GITHUB_RELEASE_API: &str =
     "https://api.github.com/repos/cani2223322-ux/zapret-ui/releases/latest";
+const APP_DOWNLOAD_PREFIX: &str =
+    "https://github.com/cani2223322-ux/zapret-ui/releases/download/";
 const IPSET_UPDATE_URL: &str =
     "https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/ipset-service.txt";
 
@@ -49,6 +59,8 @@ pub struct AppUpdateCheck {
     pub release_url: String,
     pub installer_url: Option<String>,
     pub installer_name: Option<String>,
+    pub signature_url: Option<String>,
+    pub signature_present: bool,
     pub release_notes: Option<String>,
 }
 
@@ -108,7 +120,12 @@ pub fn read_local_zapret_version(zapret_dir: &Path) -> String {
     "неизвестна".to_string()
 }
 
-pub fn run_diagnostics(zapret_dir: Option<&Path>, is_admin: bool) -> DiagnosticsReport {
+pub fn run_diagnostics(
+    zapret_dir: Option<&Path>,
+    is_admin: bool,
+    is_bundled_mode: bool,
+    hash_store_path: Option<&Path>,
+) -> DiagnosticsReport {
     let mut items: Vec<DiagnosticItem> = Vec::new();
 
     // 1. Права администратора
@@ -288,6 +305,24 @@ pub fn run_diagnostics(zapret_dir: Option<&Path>, is_admin: bool) -> Diagnostics
         }
     }
 
+    // 8. Целостность и цифровые подписи
+    let local_ver = zapret_dir
+        .map(read_local_zapret_version)
+        .unwrap_or_else(|| BUNDLED_VERSION.to_string());
+    let integrity_rep = inspect_integrity(
+        zapret_dir,
+        is_bundled_mode,
+        BUNDLED_VERSION,
+        &local_ver,
+        hash_store_path,
+    );
+    items.push(DiagnosticItem {
+        id: "integrity".into(),
+        title: "Целостность и подписи".into(),
+        status: integrity_rep.status,
+        detail: integrity_rep.detail,
+    });
+
     let mut report = String::from("=== Диагностика Zapret UI ===\n");
     if let Some(dir) = zapret_dir {
         report.push_str(&format!(
@@ -404,11 +439,20 @@ pub async fn check_zapret_update(zapret_dir: &Path) -> Result<UpdateCheckResult,
     })
 }
 
-pub async fn update_zapret_from_github(zapret_dir: &Path) -> Result<ActionResult, String> {
+pub async fn update_zapret_from_github(
+    zapret_dir: &Path,
+    hash_store_path: Option<&Path>,
+) -> Result<ActionResult, String> {
     let check = check_zapret_update(zapret_dir).await?;
     let zip_url = check
         .zip_url
         .ok_or_else(|| "В последнем релизе на GitHub не найден .zip архив.".to_string())?;
+    if !zip_url.starts_with(FLOWSEAL_DOWNLOAD_PREFIX) {
+        return Err(
+            "Недопустимый URL архива zapret — разрешена загрузка только с официального GitHub Flowseal."
+                .to_string(),
+        );
+    }
 
     let client = github_client()?;
     let bytes = client
@@ -424,21 +468,61 @@ pub async fn update_zapret_from_github(zapret_dir: &Path) -> Result<ActionResult
 
     let target = zapret_dir.to_path_buf();
     let latest_ver = check.latest_version.clone();
+    let store_owned = hash_store_path.map(Path::to_path_buf);
 
-    tokio::task::spawn_blocking(move || extract_zapret_zip(&bytes, &target, &latest_ver))
-        .await
-        .map_err(|e| format!("Ошибка распаковки: {e}"))??;
+    tokio::task::spawn_blocking(move || {
+        extract_zapret_zip_verified(&bytes, &target, &latest_ver, store_owned.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Ошибка распаковки: {e}"))??;
 
     Ok(ActionResult {
         ok: true,
         message: format!(
-            "Обновлено до zapret v{} (пользовательские списки сохранены).",
+            "Обновлено до zapret v{} (подпись WinDivert проверена, пользовательские списки сохранены).",
             check.latest_version
         ),
     })
 }
 
-fn extract_zapret_zip(bytes: &[u8], target_dir: &Path, version: &str) -> Result<(), String> {
+fn copy_staging_to_target(src: &Path, dst: &Path, root_src: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Не удалось создать папку {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Не удалось прочитать {}: {e}", src.display()))?;
+    for entry in entries.filter_map(|e| e.ok()) {
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let dst_path = dst.join(&file_name);
+        if src_path.is_dir() {
+            copy_staging_to_target(&src_path, &dst_path, root_src)?;
+            continue;
+        }
+        let rel = src_path
+            .strip_prefix(root_src)
+            .unwrap_or(&src_path)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase();
+        if (rel.ends_with("-user.txt")
+            || rel.ends_with("game_filter.enabled")
+            || rel.ends_with("youtube_ws.enabled"))
+            && dst_path.exists()
+        {
+            continue;
+        }
+        fs::copy(&src_path, &dst_path)
+            .map_err(|e| format!("Не удалось записать {}: {e}", dst_path.display()))?;
+    }
+    Ok(())
+}
+
+fn extract_zapret_zip_verified(
+    bytes: &[u8],
+    target_dir: &Path,
+    version: &str,
+    hash_store_path: Option<&Path>,
+) -> Result<(), String> {
     let reader = Cursor::new(bytes);
     let mut archive =
         zip::ZipArchive::new(reader).map_err(|e| format!("Повреждённый ZIP-архив: {e}"))?;
@@ -466,51 +550,76 @@ fn extract_zapret_zip(bytes: &[u8], target_dir: &Path, version: &str) -> Result<
     }
     let strip_prefix = common_prefix.unwrap_or_default();
 
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Ошибка чтения элемента архива: {e}"))?;
-        let raw_name = entry.name().replace('\\', "/");
-        let rel = if !strip_prefix.is_empty() {
-            raw_name.strip_prefix(&strip_prefix).unwrap_or(&raw_name)
-        } else {
-            &raw_name
-        };
+    // Распаковываем сначала во временную staging-папку, проверяем структуру и подпись драйвера.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging_dir = std::env::temp_dir().join(format!(
+        "ZapretUI-Staging-{}-{}",
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("Не удалось создать временную папку распаковки: {e}"))?;
 
-        if rel.is_empty() || rel.contains("..") {
-            continue;
+    let stage_result: Result<(), String> = (|| {
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Ошибка чтения элемента архива: {e}"))?;
+            // Надёжная защита от zip-slip (проверка enclosed_name)
+            let Some(safe_enclosed) = entry.enclosed_name() else {
+                return Err(format!(
+                    "Архив содержит небезопасный путь ({}) — обновление отменено.",
+                    entry.name()
+                ));
+            };
+            let raw_name = safe_enclosed.to_string_lossy().replace('\\', "/");
+            let rel = if !strip_prefix.is_empty() {
+                raw_name.strip_prefix(&strip_prefix).unwrap_or(&raw_name)
+            } else {
+                &raw_name
+            };
+
+            if rel.is_empty() || rel.contains("..") {
+                continue;
+            }
+
+            let out_path = staging_dir.join(rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)
+                    .map_err(|e| format!("Не удалось создать папку {}: {e}", out_path.display()))?;
+                continue;
+            }
+
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+            }
+            let mut out_file = fs::File::create(&out_path)
+                .map_err(|e| format!("Не удалось записать {}: {e}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))?;
         }
 
-        let out_path = target_dir.join(rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Не удалось создать папку {}: {e}", out_path.display()))?;
-            continue;
-        }
+        validate_zapret_dir(&staging_dir).map_err(|e| {
+            format!("Скачанный архив не похож на корректный пакет zapret: {e}")
+        })?;
+        verify_windivert_driver(&staging_dir)?;
 
-        // Preserve user lists & saved filter flags across updates
-        let lower = rel.to_lowercase();
-        if (lower.ends_with("-user.txt")
-            || lower.ends_with("game_filter.enabled")
-            || lower.ends_with("youtube_ws.enabled"))
-            && out_path.exists()
-        {
-            continue;
-        }
+        copy_staging_to_target(&staging_dir, target_dir, &staging_dir)?;
+        let _ = fs::write(target_dir.join(".zapret-ui-bundled-version"), version);
+        ensure_default_user_lists(target_dir);
 
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
+        if let Some(store_path) = hash_store_path {
+            let _ = save_updated_dir_hashes(store_path, target_dir, version);
         }
-        let mut out_file = fs::File::create(&out_path)
-            .map_err(|e| format!("Не удалось записать {}: {e}", out_path.display()))?;
-        std::io::copy(&mut entry, &mut out_file)
-            .map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))?;
-    }
+        Ok(())
+    })();
 
-    let _ = fs::write(target_dir.join(".zapret-ui-bundled-version"), version);
-    ensure_default_user_lists(target_dir);
-    Ok(())
+    let _ = fs::remove_dir_all(&staging_dir);
+    stage_result
 }
 
 pub async fn update_ipset_from_github(zapret_dir: &Path) -> Result<ActionResult, String> {
@@ -580,6 +689,8 @@ pub async fn check_app_update() -> Result<AppUpdateCheck, String> {
             release_url: "https://github.com/cani2223322-ux/zapret-ui/releases".to_string(),
             installer_url: None,
             installer_name: None,
+            signature_url: None,
+            signature_present: false,
             release_notes: None,
         });
     }
@@ -609,6 +720,14 @@ pub async fn check_app_update() -> Result<AppUpdateCheck, String> {
                 .find(|a| a.name.to_lowercase().ends_with(".exe"))
         });
 
+    let sig_asset = installer.and_then(|inst| {
+        let expected_sig = format!("{}.sig", inst.name).to_lowercase();
+        release
+            .assets
+            .iter()
+            .find(|a| a.name.to_lowercase() == expected_sig)
+    });
+
     let notes = release
         .body
         .map(|b| b.trim().to_string())
@@ -621,11 +740,18 @@ pub async fn check_app_update() -> Result<AppUpdateCheck, String> {
         release_url: release.html_url,
         installer_url: installer.map(|a| a.browser_download_url.clone()),
         installer_name: installer.map(|a| a.name.clone()),
+        signature_url: sig_asset.map(|a| a.browser_download_url.clone()),
+        signature_present: sig_asset.is_some(),
         release_notes: notes,
     })
 }
 
-pub async fn download_app_installer() -> Result<std::path::PathBuf, String> {
+pub struct VerifiedInstaller {
+    pub path: PathBuf,
+    pub expected_sha256: String,
+}
+
+pub async fn download_app_installer(updates_dir: Option<&Path>) -> Result<VerifiedInstaller, String> {
     let check = check_app_update().await?;
     if !check.update_available {
         return Err(format!(
@@ -636,6 +762,21 @@ pub async fn download_app_installer() -> Result<std::path::PathBuf, String> {
     let url = check
         .installer_url
         .ok_or_else(|| "В релизе на GitHub не найден .exe установщик.".to_string())?;
+    if !url.starts_with(APP_DOWNLOAD_PREFIX) {
+        return Err(
+            "Недопустимый URL установщика — разрешено скачивание только из официального репозитория Zapret UI."
+                .to_string(),
+        );
+    }
+
+    let sig_url = check.signature_url.ok_or_else(|| {
+        "В релизе на GitHub отсутствует файл цифровой подписи (.sig). Автоустановка заблокирована для защиты от подмены."
+            .to_string()
+    })?;
+    if !sig_url.starts_with(APP_DOWNLOAD_PREFIX) {
+        return Err("Недопустимый URL файла подписи (.sig).".to_string());
+    }
+
     let file_name = check
         .installer_name
         .unwrap_or_else(|| format!("ZapretUI-{}-setup.exe", check.latest_version));
@@ -645,6 +786,17 @@ pub async fn download_app_installer() -> Result<std::path::PathBuf, String> {
         .user_agent("ZapretUI/0.3")
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
+
+    let sig_text = client
+        .get(&sig_url)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка скачивания подписи (.sig): {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Не удалось загрузить файл подписи (.sig): {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("Не удалось прочитать файл подписи (.sig): {e}"))?;
 
     let bytes = client
         .get(&url)
@@ -657,9 +809,15 @@ pub async fn download_app_installer() -> Result<std::path::PathBuf, String> {
         .await
         .map_err(|e| format!("Не удалось прочитать установщик: {e}"))?;
 
-    let out_dir = std::env::temp_dir().join("ZapretUI-Update");
+    // Криптографическая проверка подписи Ed25519 встроенным публичным ключом до записи на диск.
+    verify_release_signature(&bytes, &sig_text)?;
+    let expected_sha256 = sha256_bytes_hex(&bytes);
+
+    let out_dir = updates_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("ZapretUI-Update"));
     fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+        .map_err(|e| format!("Не удалось создать папку для обновления: {e}"))?;
     let safe_name: String = file_name
         .chars()
         .map(|c| {
@@ -670,11 +828,28 @@ pub async fn download_app_installer() -> Result<std::path::PathBuf, String> {
             }
         })
         .collect();
-    let installer_path = out_dir.join(safe_name);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let installer_path = out_dir.join(format!("{nanos}_{safe_name}"));
     fs::write(&installer_path, &bytes)
         .map_err(|e| format!("Не удалось сохранить установщик: {e}"))?;
 
-    Ok(installer_path)
+    // Контрольная сверка SHA-256 сразу после записи (защита от подмены на лету).
+    let disk_sha = sha256_file_hex(&installer_path)?;
+    if !disk_sha.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = fs::remove_file(&installer_path);
+        return Err(
+            "Обнаружено изменение файла установщика после записи на диск — запуск отменён."
+                .to_string(),
+        );
+    }
+
+    Ok(VerifiedInstaller {
+        path: installer_path,
+        expected_sha256,
+    })
 }
 
 pub fn open_github_url(url: &str) -> Result<(), String> {

@@ -1,4 +1,5 @@
 use crate::config::validate_zapret_dir;
+use crate::integrity::verify_bundled_manifest;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
@@ -40,12 +41,33 @@ pub fn ensure_bundled_ready(app: &AppHandle) -> Result<PathBuf, String> {
 
     let target = resolve_ascii_runtime_dir(app);
 
-    let already_synced = fs::read_to_string(target.join(MARKER_FILE))
-        .map(|v| v.trim() == BUNDLED_VERSION)
-        .unwrap_or(false)
-        && validate_zapret_dir(&target).is_ok();
+    let marker_ver = fs::read_to_string(target.join(MARKER_FILE))
+        .ok()
+        .map(|v| v.trim().to_string());
+
+    // Если папка уже содержит встроенную версию — проверяем целостность по SHA-256 манифесту.
+    // Если пользователь обновил встроенную папку через GitHub до более новой версии, не перезатираем её.
+    let already_synced = match marker_ver.as_deref() {
+        Some(v) if v == BUNDLED_VERSION => {
+            validate_zapret_dir(&target).is_ok() && verify_bundled_manifest(&target).is_ok()
+        }
+        Some(v) if !v.is_empty() => validate_zapret_dir(&target).is_ok(),
+        _ => false,
+    };
 
     if !already_synced {
+        let src_check = verify_bundled_manifest(&source);
+        if !src_check.is_ok() {
+            return Err(format!(
+                "Встроенные ресурсы приложения повреждены или подменены ({}). Переустановите Zapret UI.",
+                src_check
+                    .affected_files()
+                    .into_iter()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         copy_dir_recursive(&source, &target)?;
         fs::write(target.join(MARKER_FILE), BUNDLED_VERSION)
             .map_err(|e| format!("Не удалось записать маркер встроенного пакета: {e}"))?;

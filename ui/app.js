@@ -970,11 +970,11 @@
   els.btnInstallAppUpdate.addEventListener("click", async () => {
     els.btnInstallAppUpdate.disabled = true;
     els.btnCheckAppUpdate.disabled = true;
-    setAppUpdateStatus("Скачиваем новый установщик Zapret UI с GitHub...");
+    setAppUpdateStatus("Скачиваем установщик и проверяем подпись Ed25519...");
     try {
       const res = await invokeCmd("install_app_update_cmd");
       if (res) setAppUpdateStatus(res.message);
-      showToast("Запуск установщика обновления...");
+      showToast("Подпись проверена, запуск установщика...");
     } catch (err) {
       setAppUpdateStatus(String(err));
       showToast(String(err), true);

@@ -3,6 +3,7 @@ mod autotest;
 mod bundled;
 mod config;
 mod filters;
+mod integrity;
 mod lists;
 mod probe;
 mod process;
@@ -11,12 +12,13 @@ mod tools;
 mod tray;
 
 use autotest::{spawn_autotest, AutotestController};
-use bundled::{ensure_bundled_ready, BUNDLED_VERSION};
+use bundled::{ensure_bundled_ready, find_bundled_source, BUNDLED_VERSION};
 use config::{auto_detect_zapret_dir, load_config, save_config, validate_zapret_dir, AppConfig};
 use filters::{
     read_filters_state, replace_active_fake, set_game_filter_mode, set_ipset_mode,
     set_youtube_ws_mode, FiltersState,
 };
+use integrity::{hash_store_path_from_config, sha256_file_hex, verify_before_launch};
 use lists::{add_user_list_entry, read_user_list, save_user_list, UserListData};
 use probe::ServicesProbeResult;
 use process::{start_process, ProcessManager, ProcessStatus};
@@ -127,6 +129,41 @@ fn current_effective_dir(state: &AppState) -> Option<PathBuf> {
     state.bundled_dir.clone()
 }
 
+fn is_using_bundled_mode(state: &AppState, active_dir: &Path) -> bool {
+    let cfg = state.config.lock().unwrap();
+    if cfg.zapret_dir.is_some() {
+        return false;
+    }
+    state
+        .bundled_dir
+        .as_deref()
+        .map(|b| b == active_dir)
+        .unwrap_or(false)
+}
+
+fn verify_launch_integrity(
+    app: &AppHandle,
+    state: &AppState,
+    zapret_dir: &Path,
+) -> Result<(), String> {
+    let is_bundled = is_using_bundled_mode(state, zapret_dir);
+    let local_version = read_local_zapret_version(zapret_dir);
+    let bundled_source = if is_bundled {
+        find_bundled_source(app)
+    } else {
+        None
+    };
+    let store_path = hash_store_path_from_config(&state.config_path);
+    verify_before_launch(
+        zapret_dir,
+        bundled_source.as_deref(),
+        is_bundled,
+        BUNDLED_VERSION,
+        &local_version,
+        Some(&store_path),
+    )
+}
+
 fn ensure_selected_strategy(cfg: &mut AppConfig, strategies: &[StrategyItem]) {
     if strategies.is_empty() {
         cfg.last_strategy = None;
@@ -166,6 +203,18 @@ async fn restart_if_running(app: &AppHandle, state: &AppState) -> (ProcessStatus
     let Some(strat) = state.config.lock().unwrap().last_strategy.clone() else {
         return (state.process.lock().unwrap().status(), false);
     };
+    if let Err(err) = verify_launch_integrity(app, state, &dir) {
+        let mut proc_guard = state.process.lock().unwrap();
+        proc_guard.stop();
+        let st = ProcessStatus {
+            state: "error".to_string(),
+            strategy: Some(strat),
+            engine: None,
+            pid: None,
+            error: Some(err),
+        };
+        return (st, false);
+    }
     let Ok(parsed) = parse_strategy_bat(&dir, &strat) else {
         return (state.process.lock().unwrap().status(), false);
     };
@@ -217,6 +266,19 @@ pub(crate) fn toggle_from_tray(app: AppHandle) {
                 tray::show_main_window(&app);
                 return;
             };
+            if let Err(e) = verify_launch_integrity(&app, &state, &dir) {
+                tray::show_main_window(&app);
+                let st = ProcessStatus {
+                    state: "error".to_string(),
+                    strategy: Some(strat),
+                    engine: None,
+                    pid: None,
+                    error: Some(e),
+                };
+                let _ = app.emit("zapret-state-changed", st);
+                sync_tray(&app);
+                return;
+            }
             match parse_strategy_bat(&dir, &strat) {
                 Ok(parsed) => {
                     let proc_arc = Arc::clone(&state.process);
@@ -483,6 +545,7 @@ async fn set_selected_strategy(
                 "Для запуска драйвера WinDivert требуются права администратора.".to_string(),
             );
         }
+        verify_launch_integrity(&app, &state, &zapret_dir)?;
         let parsed = parse_strategy_bat(&zapret_dir, &file_name)?;
         let proc_arc = Arc::clone(&state.process);
         let app_clone = app.clone();
@@ -537,6 +600,7 @@ async fn toggle_zapret(
     };
 
     validate_zapret_dir(&zapret_dir)?;
+    verify_launch_integrity(&app, &state, &zapret_dir)?;
     let parsed = parse_strategy_bat(&zapret_dir, &strategy_file)?;
 
     let proc_arc = Arc::clone(&state.process);
@@ -563,6 +627,7 @@ fn start_autotest(app: AppHandle, state: State<'_, AppState>) -> Result<usize, S
     let zapret_dir = current_effective_dir(&state)
         .ok_or_else(|| "Папка со стратегиями zapret не найдена.".to_string())?;
     validate_zapret_dir(&zapret_dir)?;
+    verify_launch_integrity(&app, &state, &zapret_dir)?;
     let strategies = scan_strategies(&zapret_dir)?;
     if strategies.is_empty() {
         return Err("Не найдено ни одной стратегии для проверки.".to_string());
@@ -730,9 +795,16 @@ async fn add_user_list_entry_cmd(
 async fn run_diagnostics_cmd(state: State<'_, AppState>) -> Result<DiagnosticsReport, String> {
     let dir = current_effective_dir(&state);
     let is_admin = state.is_admin;
-    tokio::task::spawn_blocking(move || run_diagnostics(dir.as_deref(), is_admin))
-        .await
-        .map_err(|e| format!("Ошибка запуска диагностики: {e}"))
+    let is_bundled = dir
+        .as_deref()
+        .map(|d| is_using_bundled_mode(&state, d))
+        .unwrap_or(false);
+    let store_path = hash_store_path_from_config(&state.config_path);
+    tokio::task::spawn_blocking(move || {
+        run_diagnostics(dir.as_deref(), is_admin, is_bundled, Some(&store_path))
+    })
+    .await
+    .map_err(|e| format!("Ошибка запуска диагностики: {e}"))
 }
 
 #[tauri::command]
@@ -767,7 +839,8 @@ async fn update_zapret_cmd(
         running
     };
 
-    let res = update_zapret_from_github(&dir).await?;
+    let store_path = hash_store_path_from_config(&state.config_path);
+    let res = update_zapret_from_github(&dir, Some(&store_path)).await?;
 
     if was_running && state.is_admin {
         let _ = restart_if_running(&app, &state).await;
@@ -798,7 +871,12 @@ async fn install_app_update_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ActionResult, String> {
-    let installer_path = download_app_installer().await?;
+    let updates_dir = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .map(|d| d.join("updates"));
+    let verified = download_app_installer(updates_dir.as_deref()).await?;
 
     // Stop active zapret child process and cancel any autotest before launching installer.
     state.autotest.cancel.store(true, Ordering::SeqCst);
@@ -807,7 +885,17 @@ async fn install_app_update_cmd(
         proc_guard.stop();
     }
 
-    std::process::Command::new(&installer_path)
+    // Финальная проверка SHA-256 файла на диске непосредственно перед запуском.
+    let actual_sha = sha256_file_hex(&verified.path)?;
+    if !actual_sha.eq_ignore_ascii_case(&verified.expected_sha256) {
+        let _ = std::fs::remove_file(&verified.path);
+        return Err(
+            "Обнаружена подмена установщика на диске перед запуском — установка отменена!"
+                .to_string(),
+        );
+    }
+
+    std::process::Command::new(&verified.path)
         .spawn()
         .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
 
@@ -820,7 +908,8 @@ async fn install_app_update_cmd(
 
     Ok(ActionResult {
         ok: true,
-        message: "Установщик обновления запущен, приложение сейчас закроется...".to_string(),
+        message: "Подпись Ed25519 проверена. Установщик запущен, приложение сейчас закроется..."
+            .to_string(),
     })
 }
 
