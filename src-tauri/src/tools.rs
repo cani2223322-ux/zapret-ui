@@ -400,7 +400,7 @@ pub fn clear_discord_cache() -> Result<ActionResult, String> {
 fn github_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent("ZapretUI/0.2")
+        .user_agent(concat!("ZapretUI/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))
 }
@@ -783,7 +783,7 @@ pub async fn download_app_installer(updates_dir: Option<&Path>) -> Result<Verifi
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(90))
-        .user_agent("ZapretUI/0.3")
+        .user_agent(concat!("ZapretUI/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))?;
 

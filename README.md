@@ -32,7 +32,7 @@ npm.cmd run dev
 # Сборка релизного установщика (src-tauri\target\release\bundle\nsis\)
 npm.cmd run build
 # Подпись собранных установщиков локальным приватным ключом Ed25519 (создаёт *.sig и SHA256SUMS.txt)
-.\scripts\sign-release.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\sign-release.ps1
 ```
 
 ## Благодарности

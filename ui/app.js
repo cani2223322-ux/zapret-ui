@@ -5,7 +5,7 @@
 
   // Mock-данные для визуального превью в браузере
   const mockState = {
-    app_version: "0.3.0",
+    app_version: "0.4.0",
     is_admin: true,
     zapret_dir: "C:\\Users\\User\\AppData\\Local\\com.zapretui.app\\zapret-v2.0.0",
     using_bundled: true,
@@ -247,7 +247,7 @@
   }
 
   const state = {
-    appVersion: "0.3.0",
+    appVersion: "0.4.0",
     activeTab: "home",
     isAdmin: true,
     zapretDir: null,

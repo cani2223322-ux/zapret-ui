@@ -24,5 +24,6 @@
   - Добавлен 8-й пункт диагностики «Целостность и подписи» во вкладке «Сервис».
   - Создана утилита `src-tauri/src/bin/sign_release.rs` и скрипт `scripts/sign-release.ps1`; сгенерирована локальная пара ключей Ed25519 вне репозитория (`%USERPROFILE%\.zapret-ui-signing\ed25519-private.key`, права ограничены ACL).
   - Проверки: `cargo test` (14/14 пройдено, включая реальную проверку `WinVerifyTrust` и манифеста встроенных ресурсов), `cargo check --all-targets` (0 ошибок, 0 предупреждений), smoke-тест подписи и верификации `sign_release`.
+  - Выпущена версия **v0.4.0**: поднята версия в `package.json`, `Cargo.toml`, `tauri.conf.json`, `ui/index.html`, `ui/app.js`, собран релиз (`npm.cmd run build` — NSIS 4.88 MiB, MSI 6.79 MiB), подписан локальным ключом Ed25519 (`*.sig`, `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`) и опубликован на GitHub Releases (`v0.4.0`).
 - Осталось / next steps:
-  - По команде пользователя — собрать новый релиз (`npm.cmd run build`), подписать артефакты через `.\scripts\sign-release.ps1` и выложить в GitHub Releases вместе с `.sig` и `SHA256SUMS.txt`.
+  - При выходе следующих версий собирать `npm.cmd run build`, подписывать через `powershell -ExecutionPolicy Bypass -File .\scripts\sign-release.ps1` и выкладывать вместе с `.sig` и `SHA256SUMS.txt`.
