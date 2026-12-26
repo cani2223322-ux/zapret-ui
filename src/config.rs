@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const APP_IDENTIFIER: &str = "com.zapretui.app";
+
 fn default_true() -> bool {
     true
 }
@@ -22,6 +24,34 @@ impl Default for AppConfig {
             minimize_to_tray: true,
         }
     }
+}
+
+/// Папка настроек `%APPDATA%\com.zapretui.app` (совместима с v0.1–v0.4).
+pub fn app_config_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join(APP_IDENTIFIER);
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join(APP_IDENTIFIER);
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Локальная папка данных `%LOCALAPPDATA%\com.zapretui.app` (совместима с v0.1–v0.4).
+pub fn app_local_data_dir() -> Option<PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return Some(PathBuf::from(local).join(APP_IDENTIFIER));
+        }
+    }
+    None
 }
 
 pub fn load_config(path: &Path) -> AppConfig {

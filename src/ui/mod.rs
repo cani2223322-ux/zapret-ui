@@ -1,0 +1,1062 @@
+pub mod home;
+pub mod tabs;
+pub mod theme;
+
+use crate::backend::{AppCore, InitialSnapshot, UiEvent};
+use crate::filters::FiltersState;
+use crate::process::ProcessStatus;
+use crate::strategy::StrategyItem;
+use crate::tools::{AppUpdateCheck, DiagnosticItem};
+use crate::tray::TrayController;
+use crate::ui::theme::{
+    install_fonts_and_style, paint_ambient_backdrop, paint_power_icon, pill_badge,
+    titlebar_icon_button, TitleBtnIcon, ACCENT_ACTIVE_BRIGHT, ACCENT_MINT, ACCENT_ROSE, BG_TABS,
+    BG_TITLEBAR, CARD_BORDER, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Vec2};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Home,
+    Filters,
+    Lists,
+    Tools,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceUiState {
+    pub status: String, // "checking" | "online" | "offline"
+    pub label: String,
+    pub latency_ms: Option<u64>,
+}
+
+impl ServiceUiState {
+    pub fn checking() -> Self {
+        Self {
+            status: "checking".to_string(),
+            label: "Проверка...".to_string(),
+            latency_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AutotestUiState {
+    pub active: bool,
+    pub cancelling: bool,
+    pub current_index: usize,
+    pub total: usize,
+    pub current_name: String,
+    pub passed_count: usize,
+    pub best_name: Option<String>,
+    pub best_latency_ms: Option<u64>,
+    pub last_message: Option<String>,
+}
+
+struct ToastState {
+    message: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
+pub struct ZapretApp {
+    pub core: Arc<AppCore>,
+    ui_rx: mpsc::Receiver<UiEvent>,
+    tray: Option<TrayController>,
+
+    pub active_tab: ActiveTab,
+    pub app_version: String,
+    pub is_admin: bool,
+    pub zapret_dir: Option<String>,
+    pub using_bundled: bool,
+    pub bundled_available: bool,
+    pub bundled_version: String,
+    pub local_version: String,
+    pub minimize_to_tray: bool,
+    pub strategies: Vec<StrategyItem>,
+    pub selected_strategy: Option<String>,
+    pub process: ProcessStatus,
+    pub dir_error: Option<String>,
+
+    pub busy: bool,
+    pub checking_services: bool,
+    pub discord_state: ServiceUiState,
+    pub youtube_state: ServiceUiState,
+    pub autotest: AutotestUiState,
+    pub strategy_popup_was_open: bool,
+
+    // Вкладка Фильтры
+    pub filters: Option<FiltersState>,
+    pub filter_busy: bool,
+
+    // Вкладка Списки
+    pub current_list_kind: String,
+    pub list_file_name: String,
+    pub list_editor_text: String,
+    pub list_saved_text: String,
+    pub list_loaded_once: bool,
+    pub list_busy: bool,
+    pub quick_add_input: String,
+    pub pending_list_switch: Option<String>,
+    pending_list_after_save: Option<String>,
+
+    // Вкладка Сервис
+    pub app_update_info: Option<AppUpdateCheck>,
+    pub app_update_status: Option<String>,
+    pub checking_app_update: bool,
+    pub installing_app_update: bool,
+
+    pub zapret_update_available: bool,
+    pub zapret_update_status: Option<String>,
+    pub checking_zapret_update: bool,
+    pub updating_zapret: bool,
+    pub updating_ipset: bool,
+
+    pub diag_items: Vec<DiagnosticItem>,
+    pub last_diag_report: String,
+    pub running_diag: bool,
+
+    pub confirm_clear_discord_until: Option<f64>,
+    pub clearing_discord: bool,
+
+    // Модалка и toast
+    pub show_about: bool,
+    toast: Option<ToastState>,
+
+    // Автопроверка обновлений при старте (один раз через 2 секунды)
+    started_at: Instant,
+    startup_update_checked: bool,
+}
+
+impl ZapretApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        core: Arc<AppCore>,
+        ui_rx: mpsc::Receiver<UiEvent>,
+        tray: Option<TrayController>,
+    ) -> Self {
+        install_fonts_and_style(&cc.egui_ctx);
+        core.bind_egui_ctx(cc.egui_ctx.clone());
+
+        let snap = core.initial_snapshot();
+
+        let mut app = Self {
+            core,
+            ui_rx,
+            tray,
+            active_tab: ActiveTab::Home,
+            app_version: snap.app_version,
+            is_admin: snap.is_admin,
+            zapret_dir: snap.zapret_dir,
+            using_bundled: snap.using_bundled,
+            bundled_available: snap.bundled_available,
+            bundled_version: snap.bundled_version,
+            local_version: snap.local_version,
+            minimize_to_tray: snap.minimize_to_tray,
+            strategies: snap.strategies,
+            selected_strategy: snap.selected_strategy,
+            process: snap.process,
+            dir_error: snap.dir_error,
+            busy: false,
+            checking_services: false,
+            discord_state: ServiceUiState::checking(),
+            youtube_state: ServiceUiState::checking(),
+            autotest: AutotestUiState::default(),
+            strategy_popup_was_open: false,
+            filters: None,
+            filter_busy: false,
+            current_list_kind: "general".to_string(),
+            list_file_name: "list-general-user.txt".to_string(),
+            list_editor_text: String::new(),
+            list_saved_text: String::new(),
+            list_loaded_once: false,
+            list_busy: false,
+            quick_add_input: String::new(),
+            pending_list_switch: None,
+            pending_list_after_save: None,
+            app_update_info: None,
+            app_update_status: None,
+            checking_app_update: false,
+            installing_app_update: false,
+            zapret_update_available: false,
+            zapret_update_status: None,
+            checking_zapret_update: false,
+            updating_zapret: false,
+            updating_ipset: false,
+            diag_items: Vec::new(),
+            last_diag_report: String::new(),
+            running_diag: false,
+            confirm_clear_discord_until: None,
+            clearing_discord: false,
+            show_about: false,
+            toast: None,
+            started_at: Instant::now(),
+            startup_update_checked: false,
+        };
+
+        app.trigger_refresh_services();
+        app.core.spawn_load_filters();
+
+        // Опциональный CLI-флаг `--tab=<home|filters|lists|tools|about>` для быстрой визуальной отладки
+        for arg in std::env::args().skip(1) {
+            if let Some(tab) = arg.strip_prefix("--tab=") {
+                match tab {
+                    "filters" => app.switch_tab(ActiveTab::Filters),
+                    "lists" => app.switch_tab(ActiveTab::Lists),
+                    "tools" => {
+                        app.switch_tab(ActiveTab::Tools);
+                        app.running_diag = true;
+                        app.core.spawn_run_diagnostics();
+                    }
+                    "about" => app.show_about = true,
+                    _ => {}
+                }
+            }
+        }
+        app
+    }
+
+    pub fn selected_strategy_obj(&self) -> Option<&StrategyItem> {
+        let sel = self.selected_strategy.as_deref()?;
+        self.strategies.iter().find(|s| s.file_name == sel)
+    }
+
+    pub fn is_list_dirty(&self) -> bool {
+        self.list_loaded_once && self.list_editor_text != self.list_saved_text
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast = Some(ToastState {
+            message: msg.into(),
+            is_error,
+            expires_at: Instant::now() + Duration::from_millis(2800),
+        });
+    }
+
+    pub fn switch_tab(&mut self, tab: ActiveTab) {
+        self.active_tab = tab;
+        match tab {
+            ActiveTab::Filters => {
+                if !self.filter_busy {
+                    self.core.spawn_load_filters();
+                }
+            }
+            ActiveTab::Lists => {
+                // Не перетираем несохранённый черновик пользователя при возврате во вкладку!
+                if !self.list_loaded_once && !self.list_busy {
+                    self.list_busy = true;
+                    self.core
+                        .spawn_load_user_list(self.current_list_kind.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn switch_list_kind(&mut self, kind: String) {
+        self.current_list_kind = kind.clone();
+        self.pending_list_switch = None;
+        self.list_busy = true;
+        self.core.spawn_load_user_list(kind);
+    }
+
+    pub fn save_current_list(&mut self, switch_after: Option<String>) {
+        self.list_busy = true;
+        self.pending_list_switch = None;
+        self.pending_list_after_save = switch_after;
+        self.core.spawn_save_user_list(
+            self.current_list_kind.clone(),
+            self.list_editor_text.clone(),
+        );
+    }
+
+    pub fn trigger_refresh_services(&mut self) {
+        if self.checking_services {
+            return;
+        }
+        self.checking_services = true;
+        self.discord_state = ServiceUiState::checking();
+        self.youtube_state = ServiceUiState::checking();
+        self.core.spawn_check_services();
+    }
+
+    pub fn toggle_power(&mut self) {
+        if self.busy || self.autotest.active {
+            return;
+        }
+        self.autotest.last_message = None;
+        let enable = self.process.state != "running";
+        self.busy = true;
+        if enable {
+            self.process.state = "starting".to_string();
+            self.process.error = None;
+        }
+        self.core.spawn_toggle_zapret(enable, false);
+    }
+
+    pub fn select_strategy(&mut self, file_name: String) {
+        if self.busy || self.autotest.active || self.selected_strategy.as_deref() == Some(&file_name)
+        {
+            return;
+        }
+        self.autotest.last_message = None;
+        let was_running = self.process.state == "running";
+        self.selected_strategy = Some(file_name.clone());
+        self.busy = true;
+        if was_running {
+            self.process.state = "starting".to_string();
+            self.process.error = None;
+        }
+        self.core.spawn_select_strategy(file_name);
+    }
+
+    pub fn toggle_autotest(&mut self) {
+        if self.autotest.active {
+            if self.autotest.cancelling {
+                return;
+            }
+            self.autotest.cancelling = true;
+            if !self.core.cancel_autotest() {
+                self.autotest.cancelling = false;
+            }
+            return;
+        }
+
+        if self.busy || self.strategies.is_empty() {
+            return;
+        }
+
+        self.autotest.last_message = None;
+        match self.core.start_autotest() {
+            Ok(total) => {
+                self.autotest = AutotestUiState {
+                    active: true,
+                    cancelling: false,
+                    current_index: 1,
+                    total: total.max(self.strategies.len()),
+                    current_name: self
+                        .strategies
+                        .first()
+                        .map(|s| s.display_name.clone())
+                        .unwrap_or_default(),
+                    passed_count: 0,
+                    best_name: None,
+                    best_latency_ms: None,
+                    last_message: None,
+                };
+            }
+            Err(err) => {
+                self.process.state = "error".to_string();
+                self.process.error = Some(err);
+            }
+        }
+    }
+
+    pub fn trigger_check_app_update(&mut self, silent: bool) {
+        if self.checking_app_update {
+            return;
+        }
+        self.checking_app_update = true;
+        if !silent {
+            self.app_update_status = Some("Проверяем обновления Zapret UI на GitHub...".to_string());
+        }
+        self.core.spawn_check_app_update(silent);
+    }
+
+    fn apply_snapshot(&mut self, snap: InitialSnapshot) {
+        self.app_version = snap.app_version;
+        self.is_admin = snap.is_admin;
+        self.zapret_dir = snap.zapret_dir;
+        self.using_bundled = snap.using_bundled;
+        self.bundled_available = snap.bundled_available;
+        self.bundled_version = snap.bundled_version;
+        self.local_version = snap.local_version;
+        self.minimize_to_tray = snap.minimize_to_tray;
+        self.strategies = snap.strategies;
+        self.selected_strategy = snap.selected_strategy;
+        self.process = snap.process;
+        self.dir_error = snap.dir_error;
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.ui_rx.try_recv() {
+            match ev {
+                UiEvent::ProcessChanged {
+                    status,
+                    refresh_services,
+                } => {
+                    self.busy = false;
+                    self.process = status;
+                    if refresh_services {
+                        self.trigger_refresh_services();
+                    }
+                }
+                UiEvent::StrategySelected {
+                    file_name,
+                    status,
+                    refresh_services,
+                } => {
+                    self.busy = false;
+                    self.selected_strategy = Some(file_name);
+                    self.process = status;
+                    if refresh_services {
+                        self.trigger_refresh_services();
+                    }
+                }
+                UiEvent::DirChanged(res) => match res {
+                    Ok(snap) => {
+                        let msg = if snap.using_bundled {
+                            "Включены встроенные стратегии"
+                        } else {
+                            "Папка zapret подключена"
+                        };
+                        self.zapret_dir = Some(snap.zapret_dir);
+                        self.using_bundled = snap.using_bundled;
+                        self.local_version = snap.local_version;
+                        self.strategies = snap.strategies;
+                        self.selected_strategy = snap.selected_strategy;
+                        self.process = snap.process;
+                        self.filters = Some(snap.filters);
+                        self.dir_error = None;
+                        self.zapret_update_available = false;
+                        self.zapret_update_status = None;
+                        // Перезагружаем списки из новой папки
+                        self.list_loaded_once = false;
+                        self.pending_list_switch = None;
+                        if self.active_tab == ActiveTab::Lists {
+                            self.list_busy = true;
+                            self.core
+                                .spawn_load_user_list(self.current_list_kind.clone());
+                        }
+                        self.show_toast(msg, false);
+                    }
+                    Err(err) => self.show_toast(err, true),
+                },
+                UiEvent::ServicesChecked(res) => {
+                    self.checking_services = false;
+                    self.discord_state = ServiceUiState {
+                        status: res.discord.status.clone(),
+                        label: if res.discord.status == "online" {
+                            "Онлайн".to_string()
+                        } else {
+                            res.discord
+                                .error
+                                .unwrap_or_else(|| "Недоступен".to_string())
+                        },
+                        latency_ms: res.discord.latency_ms,
+                    };
+                    self.youtube_state = ServiceUiState {
+                        status: res.youtube.status.clone(),
+                        label: if res.youtube.status == "online" {
+                            "Онлайн".to_string()
+                        } else {
+                            res.youtube
+                                .error
+                                .unwrap_or_else(|| "Недоступен".to_string())
+                        },
+                        latency_ms: res.youtube.latency_ms,
+                    };
+                }
+                UiEvent::AutotestProgress(p) => {
+                    self.autotest.active = true;
+                    self.autotest.current_index = p.current_index;
+                    self.autotest.total = p.total;
+                    self.autotest.current_name = p.current_name;
+                    self.autotest.passed_count = p.passed_count;
+                    self.autotest.best_name = p.best_name;
+                    self.autotest.best_latency_ms = p.best_latency_ms;
+                }
+                UiEvent::AutotestFinished(fin) => {
+                    self.autotest.active = false;
+                    self.autotest.cancelling = false;
+                    if let Some(best) = fin.best_file {
+                        if fin.applied {
+                            self.selected_strategy = Some(best);
+                        }
+                    }
+                    self.process = fin.process;
+                    self.autotest.last_message = Some(fin.message);
+                    // Исправление бага #3: здесь проверяем только доступность сервисов,
+                    // БЕЗ лишнего дёрганья check_app_update()!
+                    self.trigger_refresh_services();
+                }
+                UiEvent::FiltersLoaded(res) => match res {
+                    Ok(f) => self.filters = Some(f),
+                    Err(err) => self.show_toast(err, true),
+                },
+                UiEvent::FilterUpdated(res) => {
+                    self.filter_busy = false;
+                    match res {
+                        Ok(out) => {
+                            self.filters = Some(out.filters);
+                            self.process = out.process;
+                            let msg = if out.restarted {
+                                format!("{} (обход перезапущен)", out.label)
+                            } else {
+                                out.label
+                            };
+                            self.show_toast(msg, false);
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::UserListLoaded(res) => {
+                    self.list_busy = false;
+                    match res {
+                        Ok(data) => {
+                            self.current_list_kind = data.kind;
+                            self.list_file_name = data.file_name;
+                            self.list_editor_text = data.content.clone();
+                            self.list_saved_text = data.content;
+                            self.list_loaded_once = true;
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::UserListSaved {
+                    result,
+                    process,
+                    restarted,
+                } => {
+                    self.list_busy = false;
+                    if let Some(proc_st) = process {
+                        self.process = proc_st;
+                    }
+                    match result {
+                        Ok(data) => {
+                            self.list_file_name = data.file_name;
+                            self.list_editor_text = data.content.clone();
+                            self.list_saved_text = data.content;
+                            self.list_loaded_once = true;
+                            let msg = if restarted {
+                                "Список сохранён (обход перезапущен)"
+                            } else {
+                                "Список сохранён"
+                            };
+                            self.show_toast(msg, false);
+                            if let Some(next_kind) = self.pending_list_after_save.take() {
+                                self.switch_list_kind(next_kind);
+                            }
+                        }
+                        Err(err) => {
+                            self.pending_list_after_save = None;
+                            self.show_toast(err, true);
+                        }
+                    }
+                }
+                UiEvent::UserListEntryAdded {
+                    result,
+                    process,
+                    restarted,
+                } => {
+                    self.list_busy = false;
+                    if let Some(proc_st) = process {
+                        self.process = proc_st;
+                    }
+                    match result {
+                        Ok(out) => {
+                            self.list_file_name = out.data.file_name;
+                            self.list_editor_text = out.data.content.clone();
+                            self.list_saved_text = out.data.content;
+                            self.list_loaded_once = true;
+                            self.quick_add_input.clear();
+                            if out.already_existed {
+                                self.show_toast(
+                                    format!("Уже есть в списке: {}", out.normalized_entry),
+                                    false,
+                                );
+                            } else if restarted {
+                                self.show_toast(
+                                    format!(
+                                        "Добавлено: {} (обход перезапущен)",
+                                        out.normalized_entry
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                self.show_toast(
+                                    format!("Добавлено: {}", out.normalized_entry),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::DiagnosticsReady(res) => {
+                    self.running_diag = false;
+                    match res {
+                        Ok(rep) => {
+                            self.diag_items = rep.items;
+                            self.last_diag_report = rep.text_report;
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::DiscordCacheCleared(res) => {
+                    self.clearing_discord = false;
+                    match res {
+                        Ok(r) => self.show_toast(r.message, false),
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::ZapretUpdateChecked(res) => {
+                    self.checking_zapret_update = false;
+                    match res {
+                        Ok(r) => {
+                            self.zapret_update_available = r.update_available;
+                            self.zapret_update_status = Some(if r.update_available {
+                                format!(
+                                    "Доступна новая версия v{} (у вас v{})",
+                                    r.latest_version, r.local_version
+                                )
+                            } else {
+                                format!("Установлена актуальная версия v{}", r.local_version)
+                            });
+                        }
+                        Err(err) => self.zapret_update_status = Some(err),
+                    }
+                }
+                UiEvent::ZapretUpdated {
+                    result,
+                    snapshot,
+                    filters,
+                } => {
+                    self.updating_zapret = false;
+                    if let Some(snap) = snapshot {
+                        self.apply_snapshot(snap);
+                    }
+                    if let Some(f) = filters {
+                        self.filters = Some(f);
+                    }
+                    match result {
+                        Ok(r) => {
+                            self.zapret_update_available = false;
+                            self.zapret_update_status = Some(r.message);
+                            self.show_toast("Пакет zapret обновлён", false);
+                            self.trigger_refresh_services();
+                        }
+                        Err(err) => {
+                            self.zapret_update_status = Some(err.clone());
+                            self.show_toast(err, true);
+                        }
+                    }
+                }
+                UiEvent::IpsetUpdated {
+                    result,
+                    process,
+                    filters,
+                    restarted,
+                } => {
+                    self.updating_ipset = false;
+                    if let Some(proc_st) = process {
+                        self.process = proc_st;
+                    }
+                    if let Some(f) = filters {
+                        self.filters = Some(f);
+                    }
+                    match result {
+                        Ok(r) => {
+                            self.zapret_update_status = Some(r.message);
+                            self.show_toast(
+                                if restarted {
+                                    "Список IPSet обновлён (обход перезапущен)"
+                                } else {
+                                    "Список IPSet обновлён"
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            self.zapret_update_status = Some(err.clone());
+                            self.show_toast(err, true);
+                        }
+                    }
+                }
+                UiEvent::AppUpdateChecked { silent, result } => {
+                    self.checking_app_update = false;
+                    match result {
+                        Ok(res) => {
+                            if res.update_available {
+                                let note = res
+                                    .release_notes
+                                    .as_deref()
+                                    .and_then(|s| s.lines().next())
+                                    .map(|line| format!(" — {line}"))
+                                    .unwrap_or_default();
+                                let extra = if res.installer_url.is_none() || !res.signature_present
+                                {
+                                    " (нет подписи .sig — доступна ручная установка с GitHub)"
+                                } else {
+                                    ""
+                                };
+                                self.app_update_status = Some(format!(
+                                    "Доступна новая версия v{}{}{}",
+                                    res.latest_version, note, extra
+                                ));
+                                if !silent {
+                                    self.show_toast(
+                                        format!("Найдено обновление v{}", res.latest_version),
+                                        false,
+                                    );
+                                }
+                            } else if !silent {
+                                self.app_update_status = Some(format!(
+                                    "Установлена последняя версия Zapret UI v{}",
+                                    res.current_version
+                                ));
+                            }
+                            self.app_update_info = Some(res);
+                        }
+                        Err(err) => {
+                            if !silent {
+                                self.app_update_status = Some(err);
+                            }
+                        }
+                    }
+                }
+                UiEvent::AppUpdateInstallResult(res) => match res {
+                    Ok(r) => {
+                        self.app_update_status = Some(r.message);
+                        self.show_toast("Подпись проверена, запуск установщика...", false);
+                    }
+                    Err(err) => {
+                        self.installing_app_update = false;
+                        self.app_update_status = Some(err.clone());
+                        self.show_toast(err, true);
+                    }
+                },
+                UiEvent::SyncTray {
+                    is_running,
+                    strategies,
+                    selected_strategy,
+                } => {
+                    if let Some(ref tray) = self.tray {
+                        tray.refresh(is_running, &strategies, selected_strategy.as_deref());
+                    }
+                }
+                UiEvent::RequestShowWindow => {
+                    self.core.wake_window_show();
+                }
+                UiEvent::RequestExit => {
+                    if let Some(ref tray) = self.tray {
+                        tray.shutdown();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn render_titlebar(&mut self, ui: &mut egui::Ui) {
+        let bar_h = 42.0;
+        let rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), bar_h));
+        ui.painter().rect_filled(rect, 0.0, BG_TITLEBAR);
+        ui.painter().line_segment(
+            [
+                egui::Pos2::new(rect.left(), rect.bottom()),
+                egui::Pos2::new(rect.right(), rect.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+        );
+
+        let has_update_pill = self
+            .app_update_info
+            .as_ref()
+            .map(|u| u.update_available)
+            .unwrap_or(false);
+        let right_reserve = if has_update_pill { 185.0 } else { 112.0 };
+        let drag_rect = egui::Rect::from_min_max(
+            rect.min,
+            egui::Pos2::new(rect.right() - right_reserve, rect.bottom()),
+        );
+        let drag_resp = ui.interact(
+            drag_rect,
+            ui.scope_id().with("titlebar_drag"),
+            Sense::click_and_drag(),
+        );
+        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 0.0))),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.horizontal_centered(|ui| {
+                    // Логотип-значок
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        icon_rect,
+                        CornerRadius::same(7),
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                    );
+                    ui.painter().rect_stroke(
+                        icon_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 76)),
+                        StrokeKind::Inside,
+                    );
+                    paint_power_icon(
+                        ui.painter(),
+                        icon_rect.center(),
+                        6.0,
+                        1.8,
+                        ACCENT_ACTIVE_BRIGHT,
+                    );
+
+                    ui.label(
+                        RichText::new("Zapret UI")
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+
+                    let engine = self
+                        .process
+                        .engine
+                        .as_deref()
+                        .or_else(|| self.selected_strategy_obj().map(|s| s.engine.as_str()));
+                    if let Some(eng) = engine {
+                        pill_badge(
+                            ui,
+                            eng,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+                            CARD_BORDER,
+                            TEXT_SECONDARY,
+                        );
+                    }
+
+                    // Правая группа кнопок заголовка
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+
+                        let close_tip = if self.minimize_to_tray {
+                            "Свернуть в трей"
+                        } else {
+                            "Закрыть"
+                        };
+                        if titlebar_icon_button(ui, TitleBtnIcon::Close, close_tip, true).clicked()
+                        {
+                            if self.minimize_to_tray {
+                                self.core.hide_window_to_tray();
+                            } else {
+                                self.core.request_graceful_exit();
+                            }
+                        }
+
+                        if titlebar_icon_button(ui, TitleBtnIcon::Minimize, "Свернуть", false)
+                            .clicked()
+                        {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        if titlebar_icon_button(ui, TitleBtnIcon::Info, "О разработчике", false)
+                            .clicked()
+                        {
+                            self.show_about = true;
+                        }
+
+                        if let Some(ref upd) = self.app_update_info {
+                            if upd.update_available {
+                                let pill_btn = egui::Button::new(
+                                    RichText::new(format!("v{}", upd.latest_version))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(ACCENT_MINT),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 46))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 130),
+                                ))
+                                .corner_radius(CornerRadius::same(99))
+                                .min_size(Vec2::new(0.0, 22.0));
+                                if ui
+                                    .add(pill_btn)
+                                    .on_hover_text("Доступна новая версия Zapret UI")
+                                    .clicked()
+                                {
+                                    self.switch_tab(ActiveTab::Tools);
+                                }
+                            }
+                        }
+                    });
+                });
+            },
+        );
+        ui.advance_cursor_after_rect(rect);
+    }
+
+    fn render_nav_tabs(&mut self, ui: &mut egui::Ui) {
+        let tabs = [
+            (ActiveTab::Home, "Главная"),
+            (ActiveTab::Filters, "Фильтры"),
+            (ActiveTab::Lists, "Списки"),
+            (ActiveTab::Tools, "Сервис"),
+        ];
+
+        Frame::new()
+            .fill(BG_TABS)
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let item_w = ((ui.available_width() - 15.0) / 4.0).max(60.0);
+
+                    for (tab, title) in tabs {
+                        let active = self.active_tab == tab;
+                        let (fill, stroke, text_c) = if active {
+                            (
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+                                TEXT_PRIMARY,
+                            )
+                        } else {
+                            (Color32::TRANSPARENT, Stroke::NONE, TEXT_SECONDARY)
+                        };
+
+                        let btn = egui::Button::new(
+                            RichText::new(title)
+                                .size(12.0)
+                                .color(text_c)
+                                .strong(),
+                        )
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(item_w, 30.0));
+
+                        if ui.add(btn).clicked() && !active {
+                            self.switch_tab(tab);
+                        }
+                    }
+                });
+            });
+
+        let y = ui.cursor().top();
+        ui.painter().line_segment(
+            [
+                egui::Pos2::new(0.0, y),
+                egui::Pos2::new(ui.ctx().content_rect().width(), y),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
+        );
+    }
+
+    fn render_toast(&mut self, ctx: &egui::Context) {
+        let Some(ref toast) = self.toast else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= toast.expires_at {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(120));
+
+        let border = if toast.is_error {
+            Color32::from_rgba_unmultiplied(239, 68, 68, 150)
+        } else {
+            Color32::from_rgba_unmultiplied(16, 185, 129, 130)
+        };
+        let text_c = if toast.is_error {
+            ACCENT_ROSE
+        } else {
+            TEXT_PRIMARY
+        };
+
+        egui::Area::new(egui::Id::unique("toast_overlay"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(16, 23, 36, 246))
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(99))
+                    .inner_margin(Margin::symmetric(14, 7))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&toast.message).size(12.0).color(text_c));
+                    });
+            });
+    }
+}
+
+impl eframe::App for ZapretApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+
+        // Одноразовая тихая проверка обновлений через 2 секунды после старта
+        if !self.startup_update_checked && self.started_at.elapsed() >= Duration::from_secs(2) {
+            self.startup_update_checked = true;
+            self.trigger_check_app_update(true);
+        } else if !self.startup_update_checked {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        // Перехватываем закрытие окна: сворачиваем в трей, если включено и нет force_exit
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let force = self.core.force_exit.load(Ordering::SeqCst);
+            if !force && self.minimize_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.core.hide_window_to_tray();
+            } else {
+                self.core.autotest.cancel.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = self.core.process.lock() {
+                    guard.stop();
+                }
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let full_rect = ui.max_rect();
+        let visual_state = if self.autotest.active {
+            "testing"
+        } else {
+            self.process.state.as_str()
+        };
+        paint_ambient_backdrop(ui.painter(), full_rect, visual_state);
+
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        self.render_titlebar(ui);
+        self.render_nav_tabs(ui);
+
+        Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_height(ui.available_height());
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+
+                match self.active_tab {
+                    ActiveTab::Home => home::render_home_tab(self, ui),
+                    ActiveTab::Filters => tabs::render_filters_tab(self, ui),
+                    ActiveTab::Lists => tabs::render_lists_tab(self, ui),
+                    ActiveTab::Tools => tabs::render_tools_tab(self, ui),
+                }
+            });
+
+        tabs::render_about_modal(self, &ctx);
+        self.render_toast(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.core.shutdown_on_exit();
+        if let Some(ref tray) = self.tray {
+            tray.shutdown();
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BG_DEEP.to_normalized_gamma_f32()
+    }
+}

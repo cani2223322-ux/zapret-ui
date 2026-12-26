@@ -6,7 +6,6 @@
 $ErrorActionPreference = "Stop"
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
-$TauriDir = Join-Path $ProjectRoot "src-tauri"
 
 if (-not (Test-Path $KeyPath)) {
     Write-Error "Приватный ключ Ed25519 не найден: $KeyPath`nУкажите путь через -KeyPath или переменную окружения ZAPRET_UI_SIGNING_KEY."
@@ -14,8 +13,8 @@ if (-not (Test-Path $KeyPath)) {
 }
 
 if ($Files.Count -eq 0) {
-    $NsisDir = Join-Path $TauriDir "target\release\bundle\nsis"
-    $MsiDir = Join-Path $TauriDir "target\release\bundle\msi"
+    $NsisDir = Join-Path $ProjectRoot "target\release\bundle\nsis"
+    $MsiDir = Join-Path $ProjectRoot "target\release\bundle\msi"
 
     $Found = @()
     if (Test-Path $NsisDir) {
@@ -26,7 +25,7 @@ if ($Files.Count -eq 0) {
     }
 
     if ($Found.Count -eq 0) {
-        Write-Error "Не найдены собранные установщики в target\release\bundle\{nsis,msi}. Сначала выполните npm.cmd run build."
+        Write-Error "Не найдены собранные установщики в target\release\bundle\{nsis,msi}. Сначала выполните .\scripts\build-installer.ps1."
         exit 1
     }
     $Files = $Found
@@ -34,7 +33,7 @@ if ($Files.Count -eq 0) {
 
 Write-Host "Подписываем артефакты релиза ключом $KeyPath..." -ForegroundColor Cyan
 
-Push-Location $TauriDir
+Push-Location $ProjectRoot
 try {
     $ArgsList = @("run", "--release", "--bin", "sign_release", "--", "sign", $KeyPath) + $Files
     & cargo @ArgsList

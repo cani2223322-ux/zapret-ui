@@ -4,7 +4,6 @@ use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -13,6 +12,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub type ProcessExitCallback = Arc<dyn Fn(ProcessStatus) + Send + Sync + 'static>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcessStatus {
@@ -144,11 +145,23 @@ impl ProcessManager {
         };
         self.status.clone()
     }
+
+    pub fn set_error(&mut self, strategy: Option<String>, error: String) -> ProcessStatus {
+        self.stop();
+        self.status = ProcessStatus {
+            state: "error".to_string(),
+            strategy,
+            engine: None,
+            pid: None,
+            error: Some(error),
+        };
+        self.status.clone()
+    }
 }
 
 pub fn start_process(
     manager: &Arc<Mutex<ProcessManager>>,
-    app: &AppHandle,
+    on_exit: Option<ProcessExitCallback>,
     strategy_name: String,
     parsed: ParsedCommand,
 ) -> ProcessStatus {
@@ -257,7 +270,6 @@ pub fn start_process(
 
     // Background watcher detects unexpected crashes while running.
     let manager_bg = Arc::clone(manager);
-    let app_bg = app.clone();
     let strategy_bg = strategy_name;
     let engine_bg = parsed.engine;
 
@@ -328,7 +340,9 @@ pub fn start_process(
                 st
             };
 
-            let _ = app_bg.emit("zapret-state-changed", updated);
+            if let Some(ref cb) = on_exit {
+                cb(updated);
+            }
             break;
         }
     });
@@ -337,16 +351,18 @@ pub fn start_process(
 }
 
 fn read_child_failure(child: &mut Child, code: Option<i32>) -> String {
-    let mut err_buf = String::new();
+    let mut err_bytes = Vec::new();
     if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut err_buf);
+        let _ = stderr.read_to_end(&mut err_bytes);
     }
-    if err_buf.trim().is_empty() {
+    if err_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        err_bytes.clear();
         if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_string(&mut err_buf);
+            let _ = stdout.read_to_end(&mut err_bytes);
         }
     }
 
+    let err_buf = crate::tools::decode_console_output(&err_bytes);
     let cleaned = err_buf
         .lines()
         .map(str::trim)
@@ -367,7 +383,9 @@ fn read_child_failure(child: &mut Child, code: Option<i32>) -> String {
     }
 
     match code {
-        Some(c) => format!("Процесс завершился с кодом {c}. Проверьте права администратора и выбранную стратегию."),
+        Some(c) => format!(
+            "Процесс завершился с кодом {c}. Проверьте права администратора и выбранную стратегию."
+        ),
         None => "Процесс неожиданно завершился.".to_string(),
     }
 }

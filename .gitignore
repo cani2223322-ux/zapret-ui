@@ -1,7 +1,5 @@
-# Зависимости и сборки
-node_modules/
-src-tauri/target/
-src-tauri/gen/
+# Сборки и временные артефакты
+/target/
 dist/
 build/
 *.msi

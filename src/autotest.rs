@@ -1,13 +1,12 @@
 use crate::config::{save_config, AppConfig};
 use crate::probe::probe_for_autotest;
-use crate::process::{start_process, ProcessManager, ProcessStatus};
+use crate::process::{start_process, ProcessExitCallback, ProcessManager, ProcessStatus};
 use crate::strategy::{parse_strategy_bat, StrategyItem};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidateScore {
@@ -76,8 +75,9 @@ pub fn is_better_candidate(new: &CandidateScore, current: Option<&CandidateScore
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_autotest(
-    app: AppHandle,
+    rt: tokio::runtime::Handle,
     zapret_dir: PathBuf,
     strategies: Vec<StrategyItem>,
     config_path: PathBuf,
@@ -85,8 +85,11 @@ pub fn spawn_autotest(
     process: Arc<Mutex<ProcessManager>>,
     running_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
+    on_progress: Arc<dyn Fn(AutotestProgress) + Send + Sync + 'static>,
+    on_finished: Arc<dyn Fn(AutotestFinished) + Send + Sync + 'static>,
+    on_winner_exit: Option<ProcessExitCallback>,
 ) {
-    tauri::async_runtime::spawn(async move {
+    rt.spawn(async move {
         let total = strategies.len();
         let mut best: Option<CandidateScore> = None;
         let mut passed_count = 0usize;
@@ -110,7 +113,7 @@ pub fn spawn_autotest(
                 best_latency_ms: best.as_ref().map(|b| b.avg_latency_ms),
                 best_tier: best.as_ref().map(|b| b.tier).unwrap_or(0),
             };
-            let _ = app.emit("autotest-progress", progress);
+            on_progress(progress);
 
             let parsed = match parse_strategy_bat(&zapret_dir, &item.file_name) {
                 Ok(p) => p,
@@ -118,10 +121,10 @@ pub fn spawn_autotest(
             };
 
             let proc_arc = Arc::clone(&process);
-            let app_clone = app.clone();
             let file_clone = item.file_name.clone();
+            // Во время тестового прогона не шлём on_exit в UI, чтобы не мигать ошибками.
             let start_res = tokio::task::spawn_blocking(move || {
-                start_process(&proc_arc, &app_clone, file_clone, parsed)
+                start_process(&proc_arc, None, file_clone, parsed)
             })
             .await;
 
@@ -190,10 +193,10 @@ pub fn spawn_autotest(
             match parsed_winner {
                 Ok(parsed) => {
                     let proc_arc = Arc::clone(&process);
-                    let app_clone = app.clone();
                     let winner_file = winner.file_name.clone();
+                    let exit_cb = on_winner_exit.clone();
                     let st = tokio::task::spawn_blocking(move || {
-                        start_process(&proc_arc, &app_clone, winner_file, parsed)
+                        start_process(&proc_arc, exit_cb, winner_file, parsed)
                     })
                     .await
                     .unwrap_or_default();
@@ -247,7 +250,7 @@ pub fn spawn_autotest(
             process: final_status,
             message,
         };
-        let _ = app.emit("autotest-finished", finished);
+        on_finished(finished);
     });
 }
 

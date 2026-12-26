@@ -1,27 +1,31 @@
-use crate::config::validate_zapret_dir;
+use crate::config::{app_local_data_dir, validate_zapret_dir};
 use crate::integrity::verify_bundled_manifest;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager};
 
 pub const BUNDLED_VERSION: &str = "2.0.0";
 const MARKER_FILE: &str = ".zapret-ui-bundled-version";
 
-pub fn find_bundled_source(app: &AppHandle) -> Option<PathBuf> {
+pub fn find_bundled_source() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Ok(res_dir) = app.path().resource_dir() {
-        candidates.push(res_dir.join("zapret-bundle"));
-        candidates.push(res_dir.join("zapret"));
-        candidates.push(
-            res_dir
-                .join("resources")
-                .join("zapret")
-                .join("zapret-discord-youtube-2.0.0"),
-        );
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("zapret-bundle"));
+            candidates.push(exe_dir.join("zapret"));
+            candidates.push(
+                exe_dir
+                    .join("resources")
+                    .join("zapret")
+                    .join("zapret-discord-youtube-2.0.0"),
+            );
+            if let Some(parent) = exe_dir.parent() {
+                candidates.push(parent.join("zapret-bundle"));
+            }
+        }
     }
 
-    // Fallback for `tauri dev` when running directly from source tree.
+    // Fallback для `cargo run` / `cargo test` прямо из дерева исходников.
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     candidates.push(
         manifest_dir
@@ -35,11 +39,11 @@ pub fn find_bundled_source(app: &AppHandle) -> Option<PathBuf> {
         .find(|p| validate_zapret_dir(p).is_ok())
 }
 
-pub fn ensure_bundled_ready(app: &AppHandle) -> Result<PathBuf, String> {
-    let source = find_bundled_source(app)
+pub fn ensure_bundled_ready() -> Result<PathBuf, String> {
+    let source = find_bundled_source()
         .ok_or_else(|| "Встроенный пакет стратегий не найден в ресурсах приложения.".to_string())?;
 
-    let target = resolve_ascii_runtime_dir(app);
+    let target = resolve_ascii_runtime_dir();
 
     let marker_ver = fs::read_to_string(target.join(MARKER_FILE))
         .ok()
@@ -77,10 +81,10 @@ pub fn ensure_bundled_ready(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn resolve_ascii_runtime_dir(app: &AppHandle) -> PathBuf {
+fn resolve_ascii_runtime_dir() -> PathBuf {
     let folder_name = format!("zapret-v{BUNDLED_VERSION}");
 
-    if let Ok(local_data) = app.path().app_local_data_dir() {
+    if let Some(local_data) = app_local_data_dir() {
         let candidate = local_data.join(&folder_name);
         if is_ascii_only(&candidate) {
             return candidate;

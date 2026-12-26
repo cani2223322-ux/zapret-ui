@@ -85,6 +85,50 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
+/// Декодирует вывод консольных утилит Windows (`netsh`, `sc`, `tasklist`):
+/// если байты валидный UTF-8 — возвращает UTF-8, иначе конвертирует из системной OEM-кодировки (CP866 на русской Windows).
+pub fn decode_console_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(decoded) = decode_codepage_windows(bytes, windows_sys::Win32::Globalization::CP_OEMCP) {
+            return decoded;
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn decode_codepage_windows(bytes: &[u8], codepage: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+
+    let len = i32::try_from(bytes.len()).ok()?;
+    unsafe {
+        let needed = MultiByteToWideChar(codepage, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&wide[..written as usize]))
+    }
+}
+
 fn run_silent(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -92,10 +136,10 @@ fn run_silent(program: &str, args: &[&str]) -> Option<String> {
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let out = cmd.output().ok()?;
-    let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut combined = decode_console_output(&out.stdout);
     if !out.stderr.is_empty() {
         combined.push('\n');
-        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+        combined.push_str(&decode_console_output(&out.stderr));
     }
     Some(combined)
 }
@@ -165,12 +209,9 @@ pub fn run_diagnostics(
         }
     });
 
-    // 3. TCP Timestamps
+    // 3. TCP Timestamps (проверяем строку именно с timestamps / метками времени, с корректной декодировкой CP866)
     let tcp_ts = run_silent("netsh", &["interface", "tcp", "show", "global"])
-        .map(|s| {
-            let low = s.to_lowercase();
-            low.contains("timestamps") && (low.contains("enabled") || low.contains("включено"))
-        })
+        .map(|s| parse_tcp_timestamps_enabled(&s))
         .unwrap_or(false);
     items.push(if tcp_ts {
         DiagnosticItem {
@@ -184,7 +225,8 @@ pub fn run_diagnostics(
             id: "tcp_ts".into(),
             title: "TCP Timestamps".into(),
             status: "warn".into(),
-            detail: "Выключены (рекомендуется netsh interface tcp set global timestamps=enabled)".into(),
+            detail: "Выключены (рекомендуется netsh interface tcp set global timestamps=enabled)"
+                .into(),
         }
     });
 
@@ -324,6 +366,7 @@ pub fn run_diagnostics(
     });
 
     let mut report = String::from("=== Диагностика Zapret UI ===\n");
+    report.push_str(&format!("Версия Zapret UI: v{}\n", env!("CARGO_PKG_VERSION")));
     if let Some(dir) = zapret_dir {
         report.push_str(&format!(
             "Версия zapret: {}\n",
@@ -343,6 +386,23 @@ pub fn run_diagnostics(
         items,
         text_report: report,
     }
+}
+
+fn parse_tcp_timestamps_enabled(output: &str) -> bool {
+    for line in output.lines() {
+        let low = line.to_lowercase();
+        let is_ts_line = low.contains("timestamps")
+            || low.contains("метки времени")
+            || low.contains("rfc 1323");
+        if is_ts_line {
+            return low.contains("enabled")
+                || low.contains("allowed")
+                || low.contains("включено")
+                || low.contains("включен")
+                || low.contains("разрешено");
+        }
+    }
+    false
 }
 
 pub fn clear_discord_cache() -> Result<ActionResult, String> {
@@ -373,10 +433,8 @@ pub fn clear_discord_cache() -> Result<ActionResult, String> {
         let mut removed_any = false;
         for cache_sub in ["Cache", "Code Cache", "GPUCache"] {
             let sub = app_dir.join(cache_sub);
-            if sub.is_dir() {
-                if fs::remove_dir_all(&sub).is_ok() {
-                    removed_any = true;
-                }
+            if sub.is_dir() && fs::remove_dir_all(&sub).is_ok() {
+                removed_any = true;
             }
         }
         if removed_any {
@@ -420,9 +478,15 @@ pub async fn check_zapret_update(zapret_dir: &Path) -> Result<UpdateCheckResult,
         .await
         .map_err(|e| format!("Не удалось разобрать ответ GitHub: {e}"))?;
 
-    let latest = release.tag_name.trim_start_matches('v').to_string();
-    let local_clean = local_version.trim_start_matches('v');
-    let update_available = latest != local_clean;
+    let latest = release.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let local_clean = local_version.trim().trim_start_matches(['v', 'V']);
+    let latest_sv = parse_semver(&latest);
+    let local_sv = parse_semver(local_clean);
+    let update_available = if latest_sv != (0, 0, 0) && local_sv != (0, 0, 0) {
+        latest_sv > local_sv
+    } else {
+        latest != local_clean
+    };
 
     let zip_url = release
         .assets
@@ -550,7 +614,6 @@ fn extract_zapret_zip_verified(
     }
     let strip_prefix = common_prefix.unwrap_or_default();
 
-    // Распаковываем сначала во временную staging-папку, проверяем структуру и подпись драйвера.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -568,7 +631,6 @@ fn extract_zapret_zip_verified(
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("Ошибка чтения элемента архива: {e}"))?;
-            // Надёжная защита от zip-slip (проверка enclosed_name)
             let Some(safe_enclosed) = entry.enclosed_name() else {
                 return Err(format!(
                     "Архив содержит небезопасный путь ({}) — обновление отменено.",
@@ -852,6 +914,7 @@ pub async fn download_app_installer(updates_dir: Option<&Path>) -> Result<Verifi
     })
 }
 
+/// Открывает разрешённую ссылку GitHub в браузере по умолчанию пользователя (без привязки к Edge).
 pub fn open_github_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://github.com/") {
@@ -859,10 +922,29 @@ pub fn open_github_url(url: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        Command::new("explorer")
-            .arg(trimmed)
-            .spawn()
-            .map_err(|e| format!("Не удалось открыть браузер: {e}"))?;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = std::ffi::OsStr::new(trimmed)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err("Не удалось открыть ссылку в браузере по умолчанию.".to_string());
+        }
         return Ok(());
     }
     #[cfg(not(windows))]
@@ -882,5 +964,34 @@ mod tests {
         assert!(parse_semver("1.0.0") > parse_semver("0.99.99"));
         assert_eq!(parse_semver("v0.3.0"), parse_semver("0.3.0"));
         assert!(parse_semver("0.3.0-beta") == (0, 3, 0));
+    }
+
+    #[test]
+    fn parses_tcp_timestamps_in_english_and_russian() {
+        let en = "Receive-Side Scaling State          : enabled\n\
+                  RFC 1323 Timestamps                 : enabled\n";
+        assert!(parse_tcp_timestamps_enabled(en));
+
+        let en_allowed = "RFC 1323 Timestamps                 : allowed\n";
+        assert!(parse_tcp_timestamps_enabled(en_allowed));
+
+        let en_off = "RFC 1323 Timestamps                 : disabled\n";
+        assert!(!parse_tcp_timestamps_enabled(en_off));
+
+        let ru = "Состояние масштабирования           : включено\n\
+                  Метки времени RFC 1323              : включено\n";
+        assert!(parse_tcp_timestamps_enabled(ru));
+
+        let ru_off = "Метки времени RFC 1323              : отключено\n";
+        assert!(!parse_tcp_timestamps_enabled(ru_off));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_cp866_console_bytes_without_corrupting_russian() {
+        // Слово "включено" в OEM CP866: в=0xA2, к=0xAA, л=0xAB, ю=0xEE, ч=0xE7, е=0xA5, н=0xAD, о=0xAE
+        let cp866_bytes = [0xA2u8, 0xAA, 0xAB, 0xEE, 0xE7, 0xA5, 0xAD, 0xAE];
+        let decoded = decode_codepage_windows(&cp866_bytes, 866).unwrap();
+        assert_eq!(decoded, "включено");
     }
 }

@@ -156,7 +156,7 @@ pub fn set_ipset_mode(zapret_dir: &Path, mode: &str) -> Result<FiltersState, Str
                         .map_err(|e| format!("Не удалось восстановить ipset-all.txt из резервной копии: {e}"))?;
                 } else {
                     return Err(
-                        "Резервная копия ipset-all.txt не найдена. Нажмите «Обновить IPSet» во вкладке Инструменты."
+                        "Резервная копия ipset-all.txt не найдена. Нажмите «Обновить IPSet» во вкладке «Сервис»."
                             .to_string(),
                     );
                 }

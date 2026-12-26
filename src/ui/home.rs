@@ -1,0 +1,610 @@
+use crate::admin;
+use crate::ui::theme::{
+    action_button, glass_card_full, paint_folder_icon, paint_power_stage, paint_service_badge,
+    paint_warn_icon, pill_badge, state_accent, status_dot, BtnKind, ACCENT_ACTIVE_BRIGHT,
+    ACCENT_AMBER, ACCENT_ERROR, ACCENT_MINT, ACCENT_ROSE, ACCENT_SKY, ACCENT_WARN, CARD_BORDER,
+    INPUT_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use crate::ui::{ServiceUiState, ZapretApp};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+
+pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
+    let is_testing = app.autotest.active;
+    let proc_state_owned = if is_testing {
+        "testing".to_string()
+    } else {
+        app.process.state.clone()
+    };
+    let proc_state = proc_state_owned.as_str();
+
+    if matches!(proc_state, "running" | "starting" | "testing") {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("home_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(2.0);
+
+            // 1. Баннер отсутствия прав администратора (с кнопкой перезапуска от админа)
+            if !app.is_admin {
+                let full_w = ui.available_width();
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 26))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 90),
+                    ))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((full_w - 20.0).max(120.0));
+                        ui.horizontal(|ui| {
+                            paint_warn_icon(ui, ACCENT_WARN);
+                            ui.label(
+                                RichText::new("Нужны права администратора для WinDivert")
+                                    .size(11.5)
+                                    .color(ACCENT_AMBER),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if action_button(ui, "От админа", BtnKind::Accent, true)
+                                        .on_hover_text(
+                                            "Перезапустить Zapret UI с правами администратора",
+                                        )
+                                        .clicked()
+                                    {
+                                        match admin::relaunch_as_admin() {
+                                            Ok(()) => app.core.request_graceful_exit(),
+                                            Err(err) => app.show_toast(err, true),
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            // 2. Баннер dir_error (если пользовательская папка пропала/повреждена)
+            if let Some(dir_err) = app.dir_error.clone() {
+                let full_w = ui.available_width();
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 82),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((full_w - 20.0).max(120.0));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&dir_err).size(11.0).color(ACCENT_ROSE),
+                                )
+                                .wrap(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(13.0).color(ACCENT_ROSE),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        app.dir_error = None;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+
+            // 3. Главная секция: кнопка питания и статус
+            ui.add_space(if app.is_admin && app.dir_error.is_none() {
+                14.0
+            } else {
+                4.0
+            });
+            ui.vertical_centered(|ui| {
+                let time = ui.input(|i| i.time);
+                let power_disabled = is_testing || app.busy;
+                let resp = paint_power_stage(ui, proc_state, power_disabled, time);
+                if resp.clicked() && !power_disabled {
+                    app.toggle_power();
+                }
+
+                ui.add_space(6.0);
+
+                let (title, subtitle, full_error) = build_status_texts(app, proc_state);
+                let title_galley = ui.painter().layout_no_wrap(
+                    title.clone(),
+                    egui::FontId::proportional(19.0),
+                    TEXT_PRIMARY,
+                );
+                let row_w = title_galley.size().x + 20.0;
+                ui.horizontal(|ui| {
+                    let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                    ui.add_space(pad);
+                    status_dot(ui, state_accent(proc_state), 8.0);
+                    ui.label(
+                        RichText::new(title)
+                            .size(19.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                });
+
+                ui.add_space(2.0);
+                let sub_color = if proc_state == "error" {
+                    ACCENT_ROSE
+                } else {
+                    TEXT_SECONDARY
+                };
+                let sub_resp = ui.add(
+                    egui::Label::new(RichText::new(&subtitle).size(12.0).color(sub_color)).wrap(),
+                );
+                if let Some(ref err_text) = full_error {
+                    sub_resp.on_hover_text(err_text);
+                    if err_text.chars().count() > 64 {
+                        ui.add_space(2.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Скопировать полный текст ошибки")
+                                        .size(11.0)
+                                        .color(ACCENT_SKY),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(err_text.clone());
+                            app.show_toast("Текст ошибки скопирован", false);
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // 4. Блок «Статус сервисов» (Discord + YouTube строго в 2 ровные колонки)
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("СТАТУС СЕРВИСОВ")
+                        .size(10.5)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let refresh_label = if app.checking_services {
+                        "Проверка..."
+                    } else {
+                        "Обновить"
+                    };
+                    if action_button(ui, refresh_label, BtnKind::Normal, !app.checking_services)
+                        .clicked()
+                    {
+                        app.trigger_refresh_services();
+                    }
+                });
+            });
+            ui.add_space(5.0);
+
+            let discord_snap = app.discord_state.clone();
+            let youtube_snap = app.youtube_state.clone();
+            ui.columns(2, |cols| {
+                cols[0].spacing_mut().item_spacing.y = 4.0;
+                render_service_card(&mut cols[0], "Discord", true, &discord_snap);
+                cols[1].spacing_mut().item_spacing.y = 4.0;
+                render_service_card(&mut cols[1], "YouTube", false, &youtube_snap);
+            });
+
+            ui.add_space(10.0);
+
+            // 5. Блок «Стратегия обхода» и папка zapret
+            glass_card_full(ui, None, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("СТРАТЕГИЯ ОБХОДА")
+                            .size(10.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    pill_badge(
+                        ui,
+                        &app.strategies.len().to_string(),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                        CARD_BORDER,
+                        TEXT_SECONDARY,
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let autotest_enabled = !app.strategies.is_empty()
+                            && (!app.busy || is_testing)
+                            && !app.autotest.cancelling;
+                        let (btn_text, btn_kind) = if is_testing {
+                            (
+                                if app.autotest.cancelling {
+                                    "Стоп..."
+                                } else {
+                                    "Стоп"
+                                },
+                                BtnKind::Danger,
+                            )
+                        } else {
+                            ("Автоподбор", BtnKind::Accent)
+                        };
+                        if action_button(ui, btn_text, btn_kind, autotest_enabled)
+                            .on_hover_text(
+                                "Автоматически проверить все стратегии и выбрать самую быструю рабочую",
+                            )
+                            .clicked()
+                        {
+                            app.toggle_autotest();
+                        }
+                    });
+                });
+
+                ui.add_space(7.0);
+
+                if is_testing {
+                    render_autotest_bar(ui, app);
+                } else {
+                    render_strategy_combo(ui, app);
+                }
+
+                ui.add_space(8.0);
+                let sep_y = ui.cursor().top();
+                ui.painter().line_segment(
+                    [
+                        egui::Pos2::new(ui.cursor().left(), sep_y),
+                        egui::Pos2::new(ui.cursor().left() + ui.available_width(), sep_y),
+                    ],
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+                );
+                ui.add_space(7.0);
+
+                ui.horizontal(|ui| {
+                    let (folder_text, folder_tooltip) = if app.using_bundled {
+                        (
+                            format!("Встроенные (zapret v{})", app.local_version),
+                            app.zapret_dir
+                                .clone()
+                                .unwrap_or_else(|| "Встроенный пакет стратегий".to_string()),
+                        )
+                    } else {
+                        (
+                            shorten_path(app.zapret_dir.as_deref()),
+                            app.zapret_dir.clone().unwrap_or_default(),
+                        )
+                    };
+
+                    let folder_enabled = !is_testing && !app.busy;
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let pick_label = if app.using_bundled {
+                            "Своя папка"
+                        } else if app.zapret_dir.is_some() {
+                            "Сменить"
+                        } else {
+                            "Выбрать"
+                        };
+                        if action_button(ui, pick_label, BtnKind::Normal, folder_enabled).clicked()
+                        {
+                            app.core.spawn_pick_zapret_dir();
+                        }
+
+                        if !app.using_bundled && app.bundled_available {
+                            if action_button(ui, "Встроенные", BtnKind::Accent, folder_enabled)
+                                .on_hover_text("Вернуться на встроенные стратегии")
+                                .clicked()
+                            {
+                                app.core.spawn_use_bundled();
+                            }
+                        }
+
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            paint_folder_icon(ui, TEXT_MUTED);
+                            let lbl = ui.add(
+                                egui::Label::new(
+                                    RichText::new(folder_text)
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                            if !folder_tooltip.is_empty() {
+                                lbl.on_hover_text(folder_tooltip);
+                            }
+                        });
+                    });
+                });
+            });
+
+            ui.add_space(4.0);
+        });
+}
+
+fn build_status_texts(app: &ZapretApp, proc_state: &str) -> (String, String, Option<String>) {
+    let current_strat = app.selected_strategy_obj();
+
+    if app.autotest.active {
+        let idx = app.autotest.current_index.max(1);
+        let total = app.autotest.total.max(app.strategies.len()).max(1);
+        let title = if app.autotest.cancelling {
+            "Остановка...".to_string()
+        } else {
+            format!("Подбор {idx} / {total}")
+        };
+        let sub = if let Some(ref best) = app.autotest.best_name {
+            let ms = app.autotest.best_latency_ms.unwrap_or(0);
+            format!("Лучшая пока: {best} ({ms} мс)")
+        } else if !app.autotest.current_name.is_empty() {
+            format!("Проверяем: {}", app.autotest.current_name)
+        } else {
+            "Ищем рабочую стратегию...".to_string()
+        };
+        return (title, sub, None);
+    }
+
+    match proc_state {
+        "starting" => {
+            let sub = current_strat
+                .map(|s| format!("Применяем стратегию «{}»", s.display_name))
+                .unwrap_or_else(|| "Запускаем процесс обхода...".to_string());
+            ("Запуск...".to_string(), sub, None)
+        }
+        "running" => {
+            let sub = app
+                .autotest
+                .last_message
+                .clone()
+                .or_else(|| current_strat.map(|s| format!("Стратегия: {}", s.display_name)))
+                .unwrap_or_else(|| "Обход DPI работает".to_string());
+            ("Активно".to_string(), sub, None)
+        }
+        "error" => {
+            let full = app
+                .process
+                .error
+                .clone()
+                .unwrap_or_else(|| "Не удалось запустить процесс обхода".to_string());
+            let short = if full.chars().count() > 110 {
+                let truncated: String = full.chars().take(108).collect();
+                format!("{truncated}…")
+            } else {
+                full.clone()
+            };
+            ("Ошибка".to_string(), short, Some(full))
+        }
+        _ => {
+            let sub = app
+                .autotest
+                .last_message
+                .clone()
+                .unwrap_or_else(|| {
+                    if app.zapret_dir.is_some() {
+                        "Нажмите на кнопку для запуска обхода".to_string()
+                    } else {
+                        "Укажите папку с zapret-discord-youtube ниже".to_string()
+                    }
+                });
+            ("Отключено".to_string(), sub, None)
+        }
+    }
+}
+
+fn render_service_card(ui: &mut Ui, name: &str, is_discord: bool, st: &ServiceUiState) {
+    let (border_tint, dot_color, state_color) = match st.status.as_str() {
+        "online" => (
+            Some(Color32::from_rgba_unmultiplied(16, 185, 129, 70)),
+            ACCENT_ACTIVE_BRIGHT,
+            ACCENT_MINT,
+        ),
+        "offline" => (
+            Some(Color32::from_rgba_unmultiplied(239, 68, 68, 70)),
+            ACCENT_ERROR,
+            ACCENT_ROSE,
+        ),
+        _ => (None, ACCENT_WARN, TEXT_SECONDARY),
+    };
+
+    glass_card_full(ui, border_tint, |ui| {
+        ui.horizontal(|ui| {
+            paint_service_badge(ui, is_discord);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                status_dot(ui, dot_color, 8.0);
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(RichText::new(name).size(13.5).strong().color(TEXT_PRIMARY));
+        ui.add_space(1.0);
+        ui.horizontal(|ui| {
+            let ping_text = st
+                .latency_ms
+                .map(|ms| format!("{ms} мс"))
+                .unwrap_or_else(|| "—".to_string());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(ping_text).size(11.0).strong().color(TEXT_MUTED));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&st.label).size(11.5).color(state_color))
+                            .truncate(),
+                    );
+                });
+            });
+        });
+    });
+}
+
+fn render_autotest_bar(ui: &mut Ui, app: &ZapretApp) {
+    let total = app.autotest.total.max(app.strategies.len()).max(1);
+    let pct = (app.autotest.current_index as f32 / total as f32).clamp(0.0, 1.0);
+    let avail_w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 36.0), Sense::hover());
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), INPUT_BG);
+
+    let fill_w = rect.width() * pct;
+    if fill_w > 2.0 {
+        let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(
+            fill_rect,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 72),
+        );
+    }
+
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 95)),
+        StrokeKind::Inside,
+    );
+
+    let current_text = if app.autotest.current_name.is_empty() {
+        "Подготовка..."
+    } else {
+        app.autotest.current_name.as_str()
+    };
+    let stats_text = format!("рабочих: {}", app.autotest.passed_count);
+
+    painter.text(
+        egui::Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        current_text,
+        egui::FontId::proportional(12.5),
+        TEXT_PRIMARY,
+    );
+    painter.text(
+        egui::Pos2::new(rect.right() - 12.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        stats_text,
+        egui::FontId::proportional(11.5),
+        ACCENT_SKY,
+    );
+}
+
+fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
+    let avail_w = ui.available_width();
+    let enabled = !app.strategies.is_empty() && !app.busy && !app.autotest.active;
+
+    let selected_label = app
+        .selected_strategy_obj()
+        .map(|s| s.display_name.clone())
+        .unwrap_or_else(|| "Сначала выберите папку zapret".to_string());
+
+    let mut newly_selected: Option<String> = None;
+    let mut popup_rendered = false;
+    let should_scroll_to_selected = !app.strategy_popup_was_open;
+
+    ui.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt("strategy_selector")
+            .width(avail_w)
+            .height(240.0)
+            .wrap_mode(egui::TextWrapMode::Truncate)
+            .selected_text(RichText::new(&selected_label).size(12.5).color(TEXT_PRIMARY))
+            .show_ui(ui, |ui| {
+                popup_rendered = true;
+                ui.set_min_width((avail_w - 16.0).max(200.0));
+                for item in &app.strategies {
+                    let is_selected = app.selected_strategy.as_deref() == Some(&item.file_name);
+                    let row_bg = if is_selected {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 38)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let text_c = if is_selected {
+                        ACCENT_MINT
+                    } else {
+                        TEXT_PRIMARY
+                    };
+
+                    let resp = Frame::new()
+                        .fill(row_bg)
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_width((avail_w - 42.0).max(160.0));
+                                ui.label(
+                                    RichText::new(&item.display_name).size(12.5).color(text_c),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        pill_badge(
+                                            ui,
+                                            &item.engine,
+                                            if is_selected {
+                                                Color32::from_rgba_unmultiplied(16, 185, 129, 55)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+                                            },
+                                            Color32::TRANSPARENT,
+                                            if is_selected {
+                                                ACCENT_MINT
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        })
+                        .response
+                        .interact(Sense::click());
+
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if !is_selected {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                CornerRadius::same(7),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                            );
+                        }
+                    }
+
+                    if is_selected && should_scroll_to_selected {
+                        resp.scroll_to_me(Some(egui::Align::Center));
+                    }
+
+                    if resp.clicked() && !is_selected {
+                        newly_selected = Some(item.file_name.clone());
+                        ui.close();
+                    }
+                }
+            });
+    });
+
+    app.strategy_popup_was_open = popup_rendered;
+
+    if let Some(file_name) = newly_selected {
+        app.select_strategy(file_name);
+    }
+}
+
+fn shorten_path(full_path: Option<&str>) -> String {
+    let Some(full) = full_path else {
+        return "Папка zapret не выбрана".to_string();
+    };
+    let normalized = full.replace('/', "\\");
+    let parts: Vec<&str> = normalized.split('\\').filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 2 {
+        return normalized;
+    }
+    format!("{}\\…\\{}", parts[0], parts[parts.len() - 1])
+}
