@@ -428,12 +428,19 @@ pub fn clear_discord_cache() -> Result<ActionResult, String> {
         if !app_dir.is_dir() {
             continue;
         }
+        let existing_caches: Vec<PathBuf> = ["Cache", "Code Cache", "GPUCache"]
+            .into_iter()
+            .map(|sub| app_dir.join(sub))
+            .filter(|p| p.is_dir())
+            .collect();
+        if existing_caches.is_empty() {
+            continue;
+        }
         let _ = run_silent("taskkill", &["/F", "/IM", exe]);
 
         let mut removed_any = false;
-        for cache_sub in ["Cache", "Code Cache", "GPUCache"] {
-            let sub = app_dir.join(cache_sub);
-            if sub.is_dir() && fs::remove_dir_all(&sub).is_ok() {
+        for sub in existing_caches {
+            if fs::remove_dir_all(&sub).is_ok() {
                 removed_any = true;
             }
         }

@@ -5,6 +5,7 @@ pub mod theme;
 use crate::backend::{AppCore, InitialSnapshot, UiEvent};
 use crate::filters::FiltersState;
 use crate::process::ProcessStatus;
+use crate::single_instance::SingleInstanceGuard;
 use crate::strategy::StrategyItem;
 use crate::tools::{AppUpdateCheck, DiagnosticItem};
 use crate::tray::TrayController;
@@ -66,6 +67,7 @@ pub struct ZapretApp {
     pub core: Arc<AppCore>,
     ui_rx: mpsc::Receiver<UiEvent>,
     tray: Option<TrayController>,
+    _instance_guard: SingleInstanceGuard,
 
     pub active_tab: ActiveTab,
     pub app_version: String,
@@ -82,6 +84,7 @@ pub struct ZapretApp {
     pub dir_error: Option<String>,
 
     pub busy: bool,
+    pub picking_dir: bool,
     pub checking_services: bool,
     pub discord_state: ServiceUiState,
     pub youtube_state: ServiceUiState,
@@ -137,6 +140,7 @@ impl ZapretApp {
         core: Arc<AppCore>,
         ui_rx: mpsc::Receiver<UiEvent>,
         tray: Option<TrayController>,
+        instance_guard: SingleInstanceGuard,
     ) -> Self {
         install_fonts_and_style(&cc.egui_ctx);
         core.bind_egui_ctx(cc.egui_ctx.clone());
@@ -147,6 +151,7 @@ impl ZapretApp {
             core,
             ui_rx,
             tray,
+            _instance_guard: instance_guard,
             active_tab: ActiveTab::Home,
             app_version: snap.app_version,
             is_admin: snap.is_admin,
@@ -161,6 +166,7 @@ impl ZapretApp {
             process: snap.process,
             dir_error: snap.dir_error,
             busy: false,
+            picking_dir: false,
             checking_services: false,
             discord_state: ServiceUiState::checking(),
             youtube_state: ServiceUiState::checking(),
@@ -310,7 +316,7 @@ impl ZapretApp {
             self.process.state = "starting".to_string();
             self.process.error = None;
         }
-        self.core.spawn_select_strategy(file_name);
+        self.core.spawn_select_strategy(file_name, false);
     }
 
     pub fn toggle_autotest(&mut self) {
@@ -406,35 +412,41 @@ impl ZapretApp {
                         self.trigger_refresh_services();
                     }
                 }
-                UiEvent::DirChanged(res) => match res {
-                    Ok(snap) => {
-                        let msg = if snap.using_bundled {
-                            "Включены встроенные стратегии"
-                        } else {
-                            "Папка zapret подключена"
-                        };
-                        self.zapret_dir = Some(snap.zapret_dir);
-                        self.using_bundled = snap.using_bundled;
-                        self.local_version = snap.local_version;
-                        self.strategies = snap.strategies;
-                        self.selected_strategy = snap.selected_strategy;
-                        self.process = snap.process;
-                        self.filters = Some(snap.filters);
-                        self.dir_error = None;
-                        self.zapret_update_available = false;
-                        self.zapret_update_status = None;
-                        // Перезагружаем списки из новой папки
-                        self.list_loaded_once = false;
-                        self.pending_list_switch = None;
-                        if self.active_tab == ActiveTab::Lists {
-                            self.list_busy = true;
-                            self.core
-                                .spawn_load_user_list(self.current_list_kind.clone());
+                UiEvent::DirPickerCancelled => {
+                    self.picking_dir = false;
+                }
+                UiEvent::DirChanged(res) => {
+                    self.picking_dir = false;
+                    match res {
+                        Ok(snap) => {
+                            let msg = if snap.using_bundled {
+                                "Включены встроенные стратегии"
+                            } else {
+                                "Папка zapret подключена"
+                            };
+                            self.zapret_dir = Some(snap.zapret_dir);
+                            self.using_bundled = snap.using_bundled;
+                            self.local_version = snap.local_version;
+                            self.strategies = snap.strategies;
+                            self.selected_strategy = snap.selected_strategy;
+                            self.process = snap.process;
+                            self.filters = Some(snap.filters);
+                            self.dir_error = None;
+                            self.zapret_update_available = false;
+                            self.zapret_update_status = None;
+                            // Перезагружаем списки из новой папки
+                            self.list_loaded_once = false;
+                            self.pending_list_switch = None;
+                            if self.active_tab == ActiveTab::Lists {
+                                self.list_busy = true;
+                                self.core
+                                    .spawn_load_user_list(self.current_list_kind.clone());
+                            }
+                            self.show_toast(msg, false);
                         }
-                        self.show_toast(msg, false);
+                        Err(err) => self.show_toast(err, true),
                     }
-                    Err(err) => self.show_toast(err, true),
-                },
+                }
                 UiEvent::ServicesChecked(res) => {
                     self.checking_services = false;
                     self.discord_state = ServiceUiState {
@@ -979,10 +991,16 @@ impl ZapretApp {
                 Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(16, 23, 36, 246))
                     .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(99))
-                    .inner_margin(Margin::symmetric(14, 7))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(14, 8))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&toast.message).size(12.0).color(text_c));
+                        ui.set_max_width(400.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&toast.message).size(12.0).color(text_c),
+                            )
+                            .wrap(),
+                        );
                     });
             });
     }
@@ -991,6 +1009,11 @@ impl ZapretApp {
 impl eframe::App for ZapretApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.core
+            .window_minimized
+            .store(is_minimized, Ordering::SeqCst);
 
         // Одноразовая тихая проверка обновлений через 2 секунды после старта
         if !self.startup_update_checked && self.started_at.elapsed() >= Duration::from_secs(2) {

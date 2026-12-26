@@ -290,7 +290,7 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         )
                     };
 
-                    let folder_enabled = !is_testing && !app.busy;
+                    let folder_enabled = !is_testing && !app.busy && !app.picking_dir;
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let pick_label = if app.using_bundled {
@@ -302,6 +302,7 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         };
                         if action_button(ui, pick_label, BtnKind::Normal, folder_enabled).clicked()
                         {
+                            app.picking_dir = true;
                             app.core.spawn_pick_zapret_dir();
                         }
 
@@ -310,6 +311,7 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 .on_hover_text("Вернуться на встроенные стратегии")
                                 .clicked()
                             {
+                                app.picking_dir = true;
                                 app.core.spawn_use_bundled();
                             }
                         }
@@ -532,6 +534,7 @@ fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
                         TEXT_PRIMARY
                     };
 
+                    let bg_idx = ui.painter().add(egui::Shape::Noop);
                     let resp = Frame::new()
                         .fill(row_bg)
                         .corner_radius(CornerRadius::same(7))
@@ -570,10 +573,13 @@ fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         if !is_selected {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                CornerRadius::same(7),
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                            ui.painter().set(
+                                bg_idx,
+                                egui::Shape::rect_filled(
+                                    resp.rect,
+                                    CornerRadius::same(7),
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+                                ),
                             );
                         }
                     }

@@ -25,14 +25,17 @@ pub fn find_bundled_source() -> Option<PathBuf> {
         }
     }
 
-    // Fallback для `cargo run` / `cargo test` прямо из дерева исходников.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(
-        manifest_dir
-            .join("resources")
-            .join("zapret")
-            .join("zapret-discord-youtube-2.0.0"),
-    );
+    // Fallback для `cargo run` / `cargo test` прямо из дерева исходников (не вшиваем путь разработчика в release .exe).
+    #[cfg(any(debug_assertions, test))]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(
+            manifest_dir
+                .join("resources")
+                .join("zapret")
+                .join("zapret-discord-youtube-2.0.0"),
+        );
+    }
 
     candidates
         .into_iter()

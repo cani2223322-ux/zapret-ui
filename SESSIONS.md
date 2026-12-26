@@ -38,3 +38,16 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (16/16 пройдено), визуальная проверка всех 5 экранов в `460×690` (`EdgeChildren=0`, single-instance тест пройден), собраны `target\release\zapret-ui.exe` (13.93 MiB, проверен `requireAdministrator` и отсутствие `WebView2Loader`/`msedgewebview2`) и NSIS-установщик `Zapret UI_0.5.0_x64-setup.exe` (5.75 MiB, UTF-8).
 - Осталось / next steps:
   - При команде на выпуск релиза `v0.5.0` — подписать `Zapret UI_0.5.0_x64-setup.exe` через `.\scripts\sign-release.ps1`, создать тег `v0.5.0` и опубликовать GitHub Release.
+
+## 2026-12-26 (часть 2) — Предрелизный аудит и исправление 12 багов
+- Сделано:
+  - Статическая линковка MSVC CRT (`.cargo/config.toml` → `+crt-static`): убрана зависимость от `VCRUNTIME140.dll` (подтверждено `dumpbin /DEPENDENTS`).
+  - Исправлен потенциальный дедлок `stdout`/`stderr` pipe у `winws2.exe` (`src/process.rs`): постоянный фоновый дренаж в кольцевой буфер (последние 8 КБ) + тест `drains_large_stdout_without_deadlock`.
+  - Переделано пробуждение единственного экземпляра (`src/single_instance.rs`): Win32 Named Event (`Local\ZapretUI_WakeEvent_v1`) + `AllowSetForegroundWindow` + поиск собственного `HWND` через `EnumWindows` по PID и заголовку.
+  - В `src/backend.rs` добавлен `process_op_lock: tokio::sync::Mutex<()>` для сериализации операций с процессом, убраны тихие ранние `return`, добавлены `UiEvent::DirPickerCancelled` и отслеживание `window_minimized`; в `src/main.rs` добавлены запись `last-error.log` и диалог `MessageBoxW` при фатальной ошибке запуска.
+  - В `src/bundled.rs` fallback `CARGO_MANIFEST_DIR` ограничен `#[cfg(any(debug_assertions, test))]`; в `src/tools.rs` очистка кэша Discord проверяет наличие папок кэша до `taskkill`.
+  - В UI исправлен порядок отрисовки hover-фона в `ComboBox` стратегий (`Shape::Noop` + `painter.set`), добавлены перенос строк в toast-уведомлениях, блокировка кнопок выбора папки (`picking_dir`), показ ошибок открытия ссылок и статус «Загрузка списка...».
+  - В `installer/zapret-ui.nsi` добавлены очистка старого `zapret-bundle`, мягкое удаление старой per-user установки Tauri (v0.1–v0.4) без удаления `com.zapretui.app` и `SetOutPath` перед автозапуском.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (17/17), `dumpbin /DEPENDENTS` (только системные DLL Windows, 0 `WebView2`/`msedge`/`VCRUNTIME140.dll`), release `zapret-ui.exe` (14.19 MiB, `requireAdministrator=True`, `resources` dev path отсутствует), NSIS `Zapret UI_0.5.0_x64-setup.exe` (5.84 MiB), визуальный smoke-тест всех 5 экранов (`EdgeChildren=0`, `SINGLE_INSTANCE_TEST` пройден).
+- Осталось / next steps:
+  - По команде пользователя — подписать `Zapret UI_0.5.0_x64-setup.exe` через `.\scripts\sign-release.ps1` и выпустить релиз `v0.5.0` на GitHub.

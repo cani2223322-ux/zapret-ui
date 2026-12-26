@@ -72,6 +72,7 @@ pub enum UiEvent {
         refresh_services: bool,
     },
     DirChanged(Result<ZapretDirSnapshot, String>),
+    DirPickerCancelled,
     ServicesChecked(ServicesProbeResult),
     AutotestProgress(AutotestProgress),
     AutotestFinished(AutotestFinished),
@@ -125,7 +126,9 @@ pub struct AppCore {
     pub autotest: AutotestController,
     pub force_exit: AtomicBool,
     pub window_visible: Arc<AtomicBool>,
+    pub window_minimized: Arc<AtomicBool>,
     pub is_admin: bool,
+    process_op_lock: tokio::sync::Mutex<()>,
     ui_tx: mpsc::Sender<UiEvent>,
     egui_ctx: OnceLock<egui::Context>,
 }
@@ -155,7 +158,9 @@ impl AppCore {
             autotest: AutotestController::default(),
             force_exit: AtomicBool::new(false),
             window_visible: Arc::new(AtomicBool::new(true)),
+            window_minimized: Arc::new(AtomicBool::new(false)),
             is_admin: admin::is_elevated(),
+            process_op_lock: tokio::sync::Mutex::new(()),
             ui_tx,
             egui_ctx: OnceLock::new(),
         });
@@ -176,13 +181,14 @@ impl AppCore {
 
     pub fn wake_window_show(&self) {
         self.window_visible.store(true, Ordering::SeqCst);
+        self.window_minimized.store(false, Ordering::SeqCst);
         if let Some(ctx) = self.egui_ctx.get() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
-        crate::single_instance::focus_existing_window("Zapret UI");
+        crate::single_instance::focus_own_window_by_title("Zapret UI");
     }
 
     pub fn hide_window_to_tray(&self) {
@@ -390,7 +396,13 @@ impl AppCore {
     pub fn spawn_toggle_zapret(self: &Arc<Self>, enable: bool, show_window_on_error: bool) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                let st = core.process.lock().unwrap().status();
+                core.emit(UiEvent::ProcessChanged {
+                    status: st,
+                    refresh_services: false,
+                });
                 return;
             }
             let status = if !enable {
@@ -468,16 +480,49 @@ impl AppCore {
         self.spawn_toggle_zapret(!is_running, true);
     }
 
-    pub fn spawn_select_strategy(self: &Arc<Self>, file_name: String) {
+    pub fn spawn_select_strategy(
+        self: &Arc<Self>,
+        file_name: String,
+        show_window_on_error: bool,
+    ) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                let current = core
+                    .config
+                    .lock()
+                    .unwrap()
+                    .last_strategy
+                    .clone()
+                    .unwrap_or(file_name);
+                let st = core.process.lock().unwrap().status();
+                core.emit(UiEvent::StrategySelected {
+                    file_name: current,
+                    status: st,
+                    refresh_services: false,
+                });
                 return;
             }
             let Some(dir) = core.current_effective_dir() else {
+                if show_window_on_error {
+                    core.wake_window_show();
+                }
+                let st = core.process.lock().unwrap().set_error(
+                    Some(file_name.clone()),
+                    "Папка со стратегиями zapret не найдена.".to_string(),
+                );
+                core.emit(UiEvent::StrategySelected {
+                    file_name,
+                    status: st,
+                    refresh_services: false,
+                });
                 return;
             };
             if !dir.join(&file_name).is_file() {
+                if show_window_on_error {
+                    core.wake_window_show();
+                }
                 let st = core.process.lock().unwrap().set_error(
                     Some(file_name.clone()),
                     format!("Стратегия «{file_name}» не найдена."),
@@ -494,6 +539,9 @@ impl AppCore {
                 let mut cfg = core.config.lock().unwrap();
                 cfg.last_strategy = Some(file_name.clone());
                 if let Err(err) = save_config(&core.config_path, &cfg) {
+                    if show_window_on_error {
+                        core.wake_window_show();
+                    }
                     let st = core
                         .process
                         .lock()
@@ -510,7 +558,11 @@ impl AppCore {
             };
 
             let status = if was_running {
-                core.start_selected_strategy(&dir, file_name.clone()).await
+                let st = core.start_selected_strategy(&dir, file_name.clone()).await;
+                if show_window_on_error && st.state == "error" {
+                    core.wake_window_show();
+                }
+                st
             } else {
                 core.sync_tray();
                 core.process.lock().unwrap().status()
@@ -528,7 +580,9 @@ impl AppCore {
     pub fn spawn_pick_zapret_dir(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::DirPickerCancelled);
                 return;
             }
             let initial_dir = core
@@ -553,6 +607,7 @@ impl AppCore {
             .flatten();
 
             let Some(folder) = picked else {
+                core.emit(UiEvent::DirPickerCancelled);
                 return;
             };
 
@@ -603,7 +658,9 @@ impl AppCore {
     pub fn spawn_use_bundled(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::DirPickerCancelled);
                 return;
             }
             let res: Result<ZapretDirSnapshot, String> = (|| {
@@ -732,7 +789,11 @@ impl AppCore {
     pub fn spawn_set_game_filter(self: &Arc<Self>, mode: String, label: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
                 return;
             }
             let res = match core.current_effective_dir() {
@@ -757,7 +818,11 @@ impl AppCore {
     pub fn spawn_set_ipset_filter(self: &Arc<Self>, mode: String, label: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
                 return;
             }
             let res = match core.current_effective_dir() {
@@ -782,7 +847,11 @@ impl AppCore {
     pub fn spawn_set_youtube_ws(self: &Arc<Self>, mode: String, label: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
                 return;
             }
             let res = match core.current_effective_dir() {
@@ -812,7 +881,11 @@ impl AppCore {
     ) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
                 return;
             }
             let res = match core.current_effective_dir() {
@@ -848,7 +921,13 @@ impl AppCore {
     pub fn spawn_save_user_list(self: &Arc<Self>, kind: String, content: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::UserListSaved {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    restarted: false,
+                });
                 return;
             }
             let res = core
@@ -873,7 +952,13 @@ impl AppCore {
     pub fn spawn_add_user_list_entry(self: &Arc<Self>, kind: String, entry: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::UserListEntryAdded {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    restarted: false,
+                });
                 return;
             }
             let res = core
@@ -939,7 +1024,13 @@ impl AppCore {
     pub fn spawn_update_zapret(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::ZapretUpdated {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    snapshot: None,
+                    filters: None,
+                });
                 return;
             }
             let Some(dir) = core.current_effective_dir() else {
@@ -997,7 +1088,14 @@ impl AppCore {
     pub fn spawn_update_ipset(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::IpsetUpdated {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    filters: None,
+                    restarted: false,
+                });
                 return;
             }
             let Some(dir) = core.current_effective_dir() else {

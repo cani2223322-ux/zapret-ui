@@ -15,11 +15,13 @@ pub mod tray;
 pub mod ui;
 
 use crate::backend::AppCore;
+use crate::single_instance::SingleInstanceGuard;
 use crate::tray::{load_window_icon_rgba, TrayAction, TrayController};
 use crate::ui::ZapretApp;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-pub fn run_app() -> Result<(), String> {
+pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
     let (core, ui_rx) = AppCore::new();
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -47,16 +49,25 @@ pub fn run_app() -> Result<(), String> {
 
     let core_for_run = Arc::clone(&core);
     let mut ui_rx_opt = Some(ui_rx);
+    let mut guard_opt = Some(instance_guard);
 
     eframe::run_native(
         "Zapret UI",
         native_options,
         Box::new(move |cc| {
+            let guard = guard_opt
+                .take()
+                .expect("SingleInstanceGuard must be moved once");
+            let core_wake = Arc::clone(&core_for_run);
+            guard.start_wake_listener(Arc::new(move || {
+                core_wake.wake_window_show();
+            }));
+
             // Создаём системный трей в UI-потоке (где уже активен Win32 message loop winit).
             let snap = core_for_run.initial_snapshot();
             let is_running = snap.process.state == "running";
-            let visible_flag = Arc::clone(&core_for_run.window_visible);
-            let visible_for_handler = Arc::clone(&visible_flag);
+            let visible_for_handler = Arc::clone(&core_for_run.window_visible);
+            let minimized_for_handler = Arc::clone(&core_for_run.window_minimized);
             let core_for_tray = Arc::clone(&core_for_run);
 
             let tray = TrayController::new(
@@ -68,17 +79,19 @@ pub fn run_app() -> Result<(), String> {
                         core_for_tray.wake_window_show();
                     }
                     TrayAction::ToggleWindowVisibility => {
-                        if visible_for_handler.load(std::sync::atomic::Ordering::SeqCst) {
-                            core_for_tray.hide_window_to_tray();
-                        } else {
+                        let visible = visible_for_handler.load(Ordering::SeqCst);
+                        let minimized = minimized_for_handler.load(Ordering::SeqCst);
+                        if !visible || minimized {
                             core_for_tray.wake_window_show();
+                        } else {
+                            core_for_tray.hide_window_to_tray();
                         }
                     }
                     TrayAction::ToggleBypass => {
                         core_for_tray.spawn_toggle_from_tray();
                     }
                     TrayAction::SelectStrategy(file_name) => {
-                        core_for_tray.spawn_select_strategy(file_name);
+                        core_for_tray.spawn_select_strategy(file_name, true);
                     }
                     TrayAction::Exit => {
                         core_for_tray.request_graceful_exit();
@@ -95,6 +108,7 @@ pub fn run_app() -> Result<(), String> {
                 Arc::clone(&core_for_run),
                 rx,
                 tray,
+                guard,
             )))
         }),
     )

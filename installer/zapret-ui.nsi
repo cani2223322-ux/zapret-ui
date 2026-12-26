@@ -75,12 +75,12 @@ Function un.onInit
 FunctionEnd
 
 Function LaunchApp
+  SetOutPath "$INSTDIR"
   ExecShell "open" "$INSTDIR\${APP_EXE}" "" SW_SHOWNORMAL
 FunctionEnd
 
 Section "Основная программа" SecMain
   SectionIn RO
-  SetShellVarContext all
   SetRegView 64
 
   ; Закрываем запущенные копии Zapret UI и процессы winws перед обновлением файлов
@@ -92,11 +92,25 @@ Section "Основная программа" SecMain
   Pop $0
   Sleep 350
 
+  ; Мягкая очистка старой per-user установки Tauri (v0.1–v0.4), НЕ трогая com.zapretui.app
+  SetShellVarContext current
+  Delete "$DESKTOP\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\Удалить ${APP_NAME}.lnk"
+  RMDir "$SMPROGRAMS\${APP_NAME}"
+  IfFileExists "$LOCALAPPDATA\${APP_NAME}\uninstall.exe" +2 0
+    IfFileExists "$LOCALAPPDATA\${APP_NAME}\${APP_EXE}" 0 +2
+      RMDir /r "$LOCALAPPDATA\${APP_NAME}"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+
+  SetShellVarContext all
+
   SetOutPath "$INSTDIR"
   File "${BIN_PATH}"
   File "/oname=icon.ico" "${ICON_PATH}"
 
   ; Встроенный пакет стратегий Flowseal zapret-discord-youtube
+  RMDir /r "$INSTDIR\zapret-bundle"
   SetOutPath "$INSTDIR\zapret-bundle"
   File "${BUNDLE_DIR}\general*.bat"
   File "${BUNDLE_DIR}\service.bat"

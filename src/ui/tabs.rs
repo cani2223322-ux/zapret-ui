@@ -471,7 +471,9 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let hint_text = if app.is_list_dirty() {
+            let hint_text = if !app.list_loaded_once && app.list_busy {
+                "Загрузка списка..."
+            } else if app.is_list_dirty() {
                 "Нажмите «Сохранить» для применения"
             } else {
                 "При сохранении обход перезапустится"
@@ -590,7 +592,9 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                             } else if action_button(ui, "Открыть релиз ↗", BtnKind::Accent, true)
                                 .clicked()
                             {
-                                let _ = open_github_url(&upd.release_url);
+                                if let Err(e) = open_github_url(&upd.release_url) {
+                                    app.show_toast(e, true);
+                                }
                             }
                         }
                     }
@@ -954,10 +958,14 @@ pub fn render_about_modal(app: &mut ZapretApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 let half = (ui.available_width() - 8.0) * 0.5;
                 if link_card_btn(ui, "Профиль GitHub", None, half, false).clicked() {
-                    let _ = open_github_url("https://github.com/cani2223322-ux");
+                    if let Err(e) = open_github_url("https://github.com/cani2223322-ux") {
+                        app.show_toast(e, true);
+                    }
                 }
                 if link_card_btn(ui, "Репозиторий UI", None, half, true).clicked() {
-                    let _ = open_github_url("https://github.com/cani2223322-ux/zapret-ui");
+                    if let Err(e) = open_github_url("https://github.com/cani2223322-ux/zapret-ui") {
+                        app.show_toast(e, true);
+                    }
                 }
             });
 
@@ -982,7 +990,11 @@ pub fn render_about_modal(app: &mut ZapretApp, ctx: &egui::Context) {
             )
             .clicked()
             {
-                let _ = open_github_url("https://github.com/Flowseal/zapret-discord-youtube");
+                if let Err(e) =
+                    open_github_url("https://github.com/Flowseal/zapret-discord-youtube")
+                {
+                    app.show_toast(e, true);
+                }
             }
             ui.add_space(4.0);
             if link_card_btn(
@@ -994,7 +1006,9 @@ pub fn render_about_modal(app: &mut ZapretApp, ctx: &egui::Context) {
             )
             .clicked()
             {
-                let _ = open_github_url("https://github.com/bol-van/zapret");
+                if let Err(e) = open_github_url("https://github.com/bol-van/zapret") {
+                    app.show_toast(e, true);
+                }
             }
 
             ui.add_space(10.0);

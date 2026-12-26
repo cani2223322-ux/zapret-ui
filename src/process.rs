@@ -3,6 +3,7 @@ use serde::Serialize;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -13,7 +14,11 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const PIPE_TAIL_LIMIT: usize = 8192;
+
 pub type ProcessExitCallback = Arc<dyn Fn(ProcessStatus) + Send + Sync + 'static>;
+
+type PipeTailBuf = Arc<Mutex<Vec<u8>>>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcessStatus {
@@ -100,6 +105,8 @@ impl Drop for JobObject {
 struct RunningHandle {
     generation: u64,
     child: Arc<Mutex<Option<Child>>>,
+    _stdout_buf: PipeTailBuf,
+    _stderr_buf: PipeTailBuf,
     #[cfg(windows)]
     _job: Option<JobObject>,
 }
@@ -159,6 +166,35 @@ impl ProcessManager {
     }
 }
 
+/// Читает pipe дочернего процесса до EOF, сохраняя только последние `PIPE_TAIL_LIMIT` байт,
+/// чтобы процесс никогда не блокировался на заполненном Windows pipe-буфере (~4 КБ).
+fn spawn_pipe_drain<R: Read + Send + 'static>(mut pipe: R, buf_arc: PipeTailBuf) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut buf) = buf_arc.lock() {
+                        if n >= PIPE_TAIL_LIMIT {
+                            buf.clear();
+                            buf.extend_from_slice(&chunk[n - PIPE_TAIL_LIMIT..n]);
+                        } else {
+                            let overflow = (buf.len() + n).saturating_sub(PIPE_TAIL_LIMIT);
+                            if overflow > 0 {
+                                buf.drain(..overflow);
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    })
+}
+
 pub fn start_process(
     manager: &Arc<Mutex<ProcessManager>>,
     on_exit: Option<ProcessExitCallback>,
@@ -204,6 +240,16 @@ pub fn start_process(
         }
     };
 
+    // Сразу дренируем stdout/stderr в фоновых потоках, чтобы избежать дедлока pipe у winws2.exe.
+    let stdout_buf: PipeTailBuf = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf: PipeTailBuf = Arc::new(Mutex::new(Vec::new()));
+    if let Some(stdout) = child.stdout.take() {
+        let _ = spawn_pipe_drain(stdout, Arc::clone(&stdout_buf));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let _ = spawn_pipe_drain(stderr, Arc::clone(&stderr_buf));
+    }
+
     #[cfg(windows)]
     let job = JobObject::create_kill_on_close();
     #[cfg(windows)]
@@ -215,7 +261,7 @@ pub fn start_process(
     std::thread::sleep(Duration::from_millis(350));
     match child.try_wait() {
         Ok(Some(exit_status)) => {
-            let err_text = read_child_failure(&mut child, exit_status.code());
+            let err_text = read_child_failure(&stderr_buf, &stdout_buf, exit_status.code());
             let status = ProcessStatus {
                 state: "error".to_string(),
                 strategy: Some(strategy_name),
@@ -262,6 +308,8 @@ pub fn start_process(
         guard.running = Some(RunningHandle {
             generation,
             child: Arc::clone(&child_arc),
+            _stdout_buf: Arc::clone(&stdout_buf),
+            _stderr_buf: Arc::clone(&stderr_buf),
             #[cfg(windows)]
             _job: job,
         });
@@ -272,6 +320,8 @@ pub fn start_process(
     let manager_bg = Arc::clone(manager);
     let strategy_bg = strategy_name;
     let engine_bg = parsed.engine;
+    let stdout_bg = Arc::clone(&stdout_buf);
+    let stderr_bg = Arc::clone(&stderr_buf);
 
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(600));
@@ -306,17 +356,10 @@ pub fn start_process(
         };
 
         if let Some(code) = exited {
-            let reason = {
-                if let Ok(mut cg) = child_arc.lock() {
-                    if let Some(mut c) = cg.take() {
-                        read_child_failure(&mut c, code)
-                    } else {
-                        "Процесс неожиданно завершился.".to_string()
-                    }
-                } else {
-                    "Процесс неожиданно завершился.".to_string()
-                }
-            };
+            if let Ok(mut cg) = child_arc.lock() {
+                let _ = cg.take();
+            }
+            let reason = read_child_failure(&stderr_bg, &stdout_bg, code);
 
             let updated = {
                 let mut guard = manager_bg.lock().unwrap();
@@ -350,16 +393,17 @@ pub fn start_process(
     running_status
 }
 
-fn read_child_failure(child: &mut Child, code: Option<i32>) -> String {
-    let mut err_bytes = Vec::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_end(&mut err_bytes);
-    }
+fn read_child_failure(
+    stderr_buf: &PipeTailBuf,
+    stdout_buf: &PipeTailBuf,
+    code: Option<i32>,
+) -> String {
+    // Даём reader-потокам дочитать хвост вывода до EOF после завершения процесса.
+    std::thread::sleep(Duration::from_millis(25));
+
+    let mut err_bytes = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
     if err_bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        err_bytes.clear();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_end(&mut err_bytes);
-        }
+        err_bytes = stdout_buf.lock().map(|b| b.clone()).unwrap_or_default();
     }
 
     let err_buf = crate::tools::decode_console_output(&err_bytes);
@@ -387,5 +431,43 @@ fn read_child_failure(child: &mut Child, code: Option<i32>) -> String {
             "Процесс завершился с кодом {c}. Проверьте права администратора и выбранную стратегию."
         ),
         None => "Процесс неожиданно завершился.".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn drains_large_stdout_without_deadlock() {
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/C",
+            "for /L %i in (1,1,1200) do @echo 012345678901234567890123456789_%i",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd.spawn().expect("cmd spawn should succeed");
+        let stdout_buf: PipeTailBuf = Arc::new(Mutex::new(Vec::new()));
+        let reader = spawn_pipe_drain(
+            child.stdout.take().expect("stdout pipe"),
+            Arc::clone(&stdout_buf),
+        );
+
+        let status = child.wait().expect("cmd should finish without deadlock");
+        assert!(status.success());
+        reader.join().expect("reader thread should exit on EOF");
+
+        let captured = stdout_buf.lock().unwrap();
+        assert_eq!(captured.len(), PIPE_TAIL_LIMIT);
+        let tail = String::from_utf8_lossy(&captured);
+        assert!(
+            tail.contains("_1200"),
+            "Expected tail of output to contain _1200"
+        );
     }
 }
