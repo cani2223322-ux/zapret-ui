@@ -51,3 +51,10 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (17/17), `dumpbin /DEPENDENTS` (только системные DLL Windows, 0 `WebView2`/`msedge`/`VCRUNTIME140.dll`), release `zapret-ui.exe` (14.19 MiB, `requireAdministrator=True`, `resources` dev path отсутствует), NSIS `Zapret UI_0.5.0_x64-setup.exe` (5.84 MiB), визуальный smoke-тест всех 5 экранов (`EdgeChildren=0`, `SINGLE_INSTANCE_TEST` пройден).
 - Осталось / next steps:
   - По команде пользователя — подписать `Zapret UI_0.5.0_x64-setup.exe` через `.\scripts\sign-release.ps1` и выпустить релиз `v0.5.0` на GitHub.
+
+## 2026-12-26 (выпуск) — Релиз Zapret UI v0.5.0
+- Сделано:
+  - Подписан установщик `Zapret UI_0.5.0_x64-setup.exe` (5.84 MiB, SHA-256 `daccd0fb8e34be015edabd22c0627acb00f394b7e4a87a74874b0239b1786a7f`) локальным ключом Ed25519; обе подписи (`.exe.sig` и `SHA256SUMS.txt.sig`) проверены встроенным публичным ключом (`VERIFIED OK`).
+  - Обновлён `CHANGELOG.md` (`0.5.0 — 2026-12-26`), создан тег `v0.5.0` и опубликован GitHub Release `v0.5.0` (с 4 подписанными ассетами).
+- Осталось / next steps:
+  - Проверить автообновление с установленной `v0.4.0` до `v0.5.0` при желании.

@@ -1,6 +1,8 @@
 # Changelog — Zapret UI
 
-## Не выпущено (0.5.0)
+## Не выпущено
+
+## 0.5.0 — 2026-12-26
 - **Полный отказ от Microsoft Edge / WebView2**:
   - Интерфейс полностью перенесён с Tauri v2 (HTML/CSS/JS + WebView2) на нативный Rust GUI (`egui` / `eframe` + `tray-icon` + `rfd`).
   - Приложение больше не зависит от Microsoft Edge, WebView2 Runtime и Node.js и не запускает фоновые процессы `msedgewebview2.exe`.
