@@ -673,3 +673,130 @@ pub fn paint_folder_icon(ui: &mut Ui, color: Color32) {
     p.rect_stroke(tab, CornerRadius::same(1), Stroke::new(1.2, color), StrokeKind::Inside);
     p.rect_stroke(body, CornerRadius::same(2), Stroke::new(1.2, color), StrokeKind::Inside);
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabIcon {
+    Home,
+    Filters,
+    Lists,
+    Tools,
+}
+
+fn paint_tab_icon(painter: &Painter, center: Pos2, icon: TabIcon, color: Color32) {
+    let stroke = Stroke::new(1.3, color);
+    match icon {
+        TabIcon::Home => {
+            // Аккуратный символ питания 11×11
+            painter.line_segment(
+                [Pos2::new(center.x, center.y - 5.2), Pos2::new(center.x, center.y - 0.8)],
+                stroke,
+            );
+            let start = -PI * 0.5 + 0.68;
+            let end = start + TAU - 1.36;
+            paint_arc(painter, center, 4.6, start, end, 1.3, color, 20);
+        }
+        TabIcon::Filters => {
+            // Три горизонтальных ползунка
+            for (dy, knob_dx) in [(-3.6_f32, -2.0_f32), (0.0, 2.2), (3.6, -1.0)] {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x - 5.0, center.y + dy),
+                        Pos2::new(center.x + 5.0, center.y + dy),
+                    ],
+                    stroke,
+                );
+                painter.circle_filled(Pos2::new(center.x + knob_dx, center.y + dy), 1.5, color);
+            }
+        }
+        TabIcon::Lists => {
+            // Три строки списка
+            painter.line_segment(
+                [Pos2::new(center.x - 4.8, center.y - 3.5), Pos2::new(center.x + 4.8, center.y - 3.5)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x - 4.8, center.y), Pos2::new(center.x + 4.8, center.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x - 4.8, center.y + 3.5), Pos2::new(center.x + 1.8, center.y + 3.5)],
+                stroke,
+            );
+        }
+        TabIcon::Tools => {
+            // Компактная шестерёнка (кольцо + 6 зубцов)
+            let r_in = 3.1;
+            let r_out = 5.1;
+            for i in 0..6 {
+                let a = (i as f32) * TAU / 6.0 - PI * 0.5;
+                let p1 = Pos2::new(center.x + r_in * a.cos(), center.y + r_in * a.sin());
+                let p2 = Pos2::new(center.x + r_out * a.cos(), center.y + r_out * a.sin());
+                painter.line_segment([p1, p2], Stroke::new(1.5, color));
+            }
+            painter.circle_stroke(center, 3.0, Stroke::new(1.3, color));
+            painter.circle_filled(center, 1.0, color);
+        }
+    }
+}
+
+/// Кнопка верхней вкладки с векторной мини-иконкой и опциональной точкой-индикатором.
+pub fn nav_tab_button(
+    ui: &mut Ui,
+    icon: TabIcon,
+    label: &str,
+    active: bool,
+    width: f32,
+    badge_color: Option<Color32>,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter();
+    let (fill, stroke, text_c) = if active {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+            TEXT_PRIMARY,
+        )
+    } else if resp.hovered() {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 11),
+            Stroke::NONE,
+            TEXT_PRIMARY,
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, TEXT_SECONDARY)
+    };
+
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    if stroke != Stroke::NONE {
+        painter.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+    }
+
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(11.8), text_c);
+    let icon_w = 12.0;
+    let gap = 5.5;
+    let total_w = icon_w + gap + galley.size().x;
+    let start_x = rect.center().x - total_w * 0.5;
+    let icon_center = Pos2::new(start_x + icon_w * 0.5, rect.center().y);
+    paint_tab_icon(painter, icon_center, icon, text_c);
+    painter.galley(
+        Pos2::new(start_x + icon_w + gap, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_c,
+    );
+
+    if let Some(bc) = badge_color {
+        let dot_pos = Pos2::new(rect.right() - 8.0, rect.top() + 7.5);
+        painter.circle_filled(
+            dot_pos,
+            4.2,
+            Color32::from_rgba_unmultiplied(bc.r(), bc.g(), bc.b(), 68),
+        );
+        painter.circle_filled(dot_pos, 2.7, bc);
+    }
+
+    resp
+}

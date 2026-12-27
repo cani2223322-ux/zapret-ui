@@ -3,6 +3,7 @@ pub mod tabs;
 pub mod theme;
 
 use crate::backend::{AppCore, InitialSnapshot, UiEvent};
+use crate::config::StrategyAutotestScore;
 use crate::filters::FiltersState;
 use crate::process::ProcessStatus;
 use crate::single_instance::SingleInstanceGuard;
@@ -10,11 +11,13 @@ use crate::strategy::StrategyItem;
 use crate::tools::{AppUpdateCheck, DiagnosticItem};
 use crate::tray::TrayController;
 use crate::ui::theme::{
-    install_fonts_and_style, paint_ambient_backdrop, paint_power_icon, pill_badge,
-    titlebar_icon_button, TitleBtnIcon, ACCENT_ACTIVE_BRIGHT, ACCENT_MINT, ACCENT_ROSE, BG_TABS,
-    BG_TITLEBAR, CARD_BORDER, TEXT_PRIMARY, TEXT_SECONDARY,
+    install_fonts_and_style, nav_tab_button, paint_ambient_backdrop, paint_power_icon, pill_badge,
+    titlebar_icon_button, TabIcon, TitleBtnIcon, ACCENT_ACTIVE_BRIGHT, ACCENT_ERROR, ACCENT_IDLE,
+    ACCENT_MINT, ACCENT_ROSE, ACCENT_SKY, ACCENT_TESTING, ACCENT_WARN, BG_TABS, BG_TITLEBAR,
+    CARD_BORDER, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Vec2};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -78,6 +81,11 @@ pub struct ZapretApp {
     pub bundled_version: String,
     pub local_version: String,
     pub minimize_to_tray: bool,
+    pub auto_start_bypass: bool,
+    pub start_minimized: bool,
+    pub autostart_with_windows: bool,
+    pub autostart_busy: bool,
+    pub autotest_results: BTreeMap<String, StrategyAutotestScore>,
     pub strategies: Vec<StrategyItem>,
     pub selected_strategy: Option<String>,
     pub process: ProcessStatus,
@@ -161,6 +169,11 @@ impl ZapretApp {
             bundled_version: snap.bundled_version,
             local_version: snap.local_version,
             minimize_to_tray: snap.minimize_to_tray,
+            auto_start_bypass: snap.auto_start_bypass,
+            start_minimized: snap.start_minimized,
+            autostart_with_windows: snap.autostart_with_windows,
+            autostart_busy: false,
+            autotest_results: snap.autotest_results,
             strategies: snap.strategies,
             selected_strategy: snap.selected_strategy,
             process: snap.process,
@@ -207,8 +220,10 @@ impl ZapretApp {
         app.core.spawn_load_filters();
 
         // Опциональный CLI-флаг `--tab=<home|filters|lists|tools|about>` для быстрой визуальной отладки
+        let mut has_tab_arg = false;
         for arg in std::env::args().skip(1) {
             if let Some(tab) = arg.strip_prefix("--tab=") {
+                has_tab_arg = true;
                 match tab {
                     "filters" => app.switch_tab(ActiveTab::Filters),
                     "lists" => app.switch_tab(ActiveTab::Lists),
@@ -221,6 +236,15 @@ impl ZapretApp {
                     _ => {}
                 }
             }
+        }
+
+        // Автовключение обхода при старте (если включено в настройках и есть права админа).
+        if !has_tab_arg
+            && app.auto_start_bypass
+            && app.is_admin
+            && app.selected_strategy.is_some()
+        {
+            app.toggle_power();
         }
         app
     }
@@ -381,6 +405,10 @@ impl ZapretApp {
         self.bundled_version = snap.bundled_version;
         self.local_version = snap.local_version;
         self.minimize_to_tray = snap.minimize_to_tray;
+        self.auto_start_bypass = snap.auto_start_bypass;
+        self.start_minimized = snap.start_minimized;
+        self.autostart_with_windows = snap.autostart_with_windows;
+        self.autotest_results = snap.autotest_results;
         self.strategies = snap.strategies;
         self.selected_strategy = snap.selected_strategy;
         self.process = snap.process;
@@ -432,6 +460,7 @@ impl ZapretApp {
                             self.process = snap.process;
                             self.filters = Some(snap.filters);
                             self.dir_error = None;
+                            self.autotest_results.clear();
                             self.zapret_update_available = false;
                             self.zapret_update_status = None;
                             // Перезагружаем списки из новой папки
@@ -490,6 +519,9 @@ impl ZapretApp {
                         }
                     }
                     self.process = fin.process;
+                    if !fin.results.is_empty() {
+                        self.autotest_results = fin.results;
+                    }
                     self.autotest.last_message = Some(fin.message);
                     // Исправление бага #3: здесь проверяем только доступность сервисов,
                     // БЕЗ лишнего дёрганья check_app_update()!
@@ -741,13 +773,36 @@ impl ZapretApp {
                         self.show_toast(err, true);
                     }
                 },
+                UiEvent::AutostartUpdated(res) => {
+                    self.autostart_busy = false;
+                    match res {
+                        Ok(enabled) => {
+                            self.autostart_with_windows = enabled;
+                            self.show_toast(
+                                if enabled {
+                                    "Автозапуск с Windows включён (без UAC)"
+                                } else {
+                                    "Автозапуск с Windows отключён"
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
                 UiEvent::SyncTray {
-                    is_running,
+                    visual_state,
                     strategies,
                     selected_strategy,
+                    autotest_results,
                 } => {
                     if let Some(ref tray) = self.tray {
-                        tray.refresh(is_running, &strategies, selected_strategy.as_deref());
+                        tray.refresh(
+                            visual_state,
+                            &strategies,
+                            selected_strategy.as_deref(),
+                            &autotest_results,
+                        );
                     }
                 }
                 UiEvent::RequestShowWindow => {
@@ -781,10 +836,14 @@ impl ZapretApp {
             .map(|u| u.update_available)
             .unwrap_or(false);
         let right_reserve = if has_update_pill { 185.0 } else { 112.0 };
-        let drag_rect = egui::Rect::from_min_max(
-            rect.min,
-            egui::Pos2::new(rect.right() - right_reserve, rect.bottom()),
-        );
+        // На не-главных вкладках в шапке есть кликабельная статус-пилюля после бейджа движка —
+        // ограничиваем область перетаскивания слева от неё, чтобы клики не терялись.
+        let drag_right = if self.active_tab != ActiveTab::Home {
+            (rect.left() + 190.0).min(rect.right() - right_reserve)
+        } else {
+            rect.right() - right_reserve
+        };
+        let drag_rect = egui::Rect::from_min_max(rect.min, egui::Pos2::new(drag_right, rect.bottom()));
         let drag_resp = ui.interact(
             drag_rect,
             ui.scope_id().with("titlebar_drag"),
@@ -840,6 +899,109 @@ impl ZapretApp {
                             CARD_BORDER,
                             TEXT_SECONDARY,
                         );
+                    }
+
+                    // Компактный кликабельный индикатор обхода в шапке на всех вкладках, кроме «Главной»
+                    if self.active_tab != ActiveTab::Home {
+                        let st_key = if self.autotest.active {
+                            "testing"
+                        } else {
+                            self.process.state.as_str()
+                        };
+                        let (dot_c, label, bg, border, fg, enabled, tip) = match st_key {
+                            "running" => (
+                                ACCENT_ACTIVE_BRIGHT,
+                                "Активно",
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                                Color32::from_rgba_unmultiplied(16, 185, 129, 105),
+                                ACCENT_MINT,
+                                !self.busy,
+                                "Нажмите, чтобы отключить обход",
+                            ),
+                            "starting" => (
+                                ACCENT_WARN,
+                                "Запуск...",
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 32),
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 95),
+                                Color32::from_rgb(252, 211, 77),
+                                false,
+                                "Запускаем процесс обхода...",
+                            ),
+                            "testing" => (
+                                ACCENT_TESTING,
+                                "Подбор...",
+                                Color32::from_rgba_unmultiplied(56, 189, 248, 32),
+                                Color32::from_rgba_unmultiplied(56, 189, 248, 95),
+                                ACCENT_SKY,
+                                true,
+                                "Перейти к прогрессу автоподбора",
+                            ),
+                            "error" => (
+                                ACCENT_ERROR,
+                                "Ошибка",
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 34),
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 100),
+                                ACCENT_ROSE,
+                                true,
+                                "Перейти на Главную, чтобы посмотреть ошибку",
+                            ),
+                            _ => (
+                                ACCENT_IDLE,
+                                "Выкл",
+                                Color32::from_rgba_unmultiplied(100, 116, 139, 30),
+                                Color32::from_rgba_unmultiplied(100, 116, 139, 85),
+                                TEXT_SECONDARY,
+                                !self.busy,
+                                "Нажмите, чтобы включить обход",
+                            ),
+                        };
+
+                        let text_g = ui.painter().layout_no_wrap(
+                            label.to_string(),
+                            egui::FontId::proportional(10.5),
+                            fg,
+                        );
+                        let pill_size = Vec2::new(text_g.size().x + 24.0, 20.0);
+                        let (p_rect, p_resp) = ui.allocate_exact_size(
+                            pill_size,
+                            if enabled { Sense::click() } else { Sense::hover() },
+                        );
+                        if enabled && p_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let painter = ui.painter();
+                        let fill_c = if enabled && p_resp.hovered() {
+                            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), bg.a().saturating_add(24))
+                        } else {
+                            bg
+                        };
+                        painter.rect_filled(p_rect, CornerRadius::same(10), fill_c);
+                        painter.rect_stroke(
+                            p_rect,
+                            CornerRadius::same(10),
+                            Stroke::new(1.0, border),
+                            StrokeKind::Inside,
+                        );
+                        painter.circle_filled(
+                            egui::Pos2::new(p_rect.left() + 8.5, p_rect.center().y),
+                            3.0,
+                            dot_c,
+                        );
+                        painter.galley(
+                            egui::Pos2::new(
+                                p_rect.left() + 15.5,
+                                p_rect.center().y - text_g.size().y * 0.5,
+                            ),
+                            text_g,
+                            fg,
+                        );
+
+                        if p_resp.on_hover_text(tip).clicked() && enabled {
+                            match st_key {
+                                "testing" | "error" => self.switch_tab(ActiveTab::Home),
+                                _ => self.toggle_power(),
+                            }
+                        }
                     }
 
                     // Правая группа кнопок заголовка
@@ -905,11 +1067,28 @@ impl ZapretApp {
     }
 
     fn render_nav_tabs(&mut self, ui: &mut egui::Ui) {
+        let lists_badge = if self.is_list_dirty() {
+            Some(ACCENT_WARN)
+        } else {
+            None
+        };
+        let has_any_update = self
+            .app_update_info
+            .as_ref()
+            .map(|u| u.update_available)
+            .unwrap_or(false)
+            || self.zapret_update_available;
+        let tools_badge = if has_any_update {
+            Some(ACCENT_ACTIVE_BRIGHT)
+        } else {
+            None
+        };
+
         let tabs = [
-            (ActiveTab::Home, "Главная"),
-            (ActiveTab::Filters, "Фильтры"),
-            (ActiveTab::Lists, "Списки"),
-            (ActiveTab::Tools, "Сервис"),
+            (ActiveTab::Home, TabIcon::Home, "Главная", None),
+            (ActiveTab::Filters, TabIcon::Filters, "Фильтры", None),
+            (ActiveTab::Lists, TabIcon::Lists, "Списки", lists_badge),
+            (ActiveTab::Tools, TabIcon::Tools, "Сервис", tools_badge),
         ];
 
         Frame::new()
@@ -921,30 +1100,11 @@ impl ZapretApp {
                     ui.spacing_mut().item_spacing.x = 5.0;
                     let item_w = ((ui.available_width() - 15.0) / 4.0).max(60.0);
 
-                    for (tab, title) in tabs {
+                    for (tab, icon, title, badge) in tabs {
                         let active = self.active_tab == tab;
-                        let (fill, stroke, text_c) = if active {
-                            (
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
-                                TEXT_PRIMARY,
-                            )
-                        } else {
-                            (Color32::TRANSPARENT, Stroke::NONE, TEXT_SECONDARY)
-                        };
-
-                        let btn = egui::Button::new(
-                            RichText::new(title)
-                                .size(12.0)
-                                .color(text_c)
-                                .strong(),
-                        )
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(item_w, 30.0));
-
-                        if ui.add(btn).clicked() && !active {
+                        if nav_tab_button(ui, icon, title, active, item_w, badge).clicked()
+                            && !active
+                        {
                             self.switch_tab(tab);
                         }
                     }

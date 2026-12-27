@@ -503,9 +503,28 @@ fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
     let avail_w = ui.available_width();
     let enabled = !app.strategies.is_empty() && !app.busy && !app.autotest.active;
 
+    // Определяем лучшую рабочую стратегию по сохранённым результатам последнего автоподбора.
+    let best_file: Option<&str> = app
+        .autotest_results
+        .iter()
+        .filter(|(_, sc)| sc.tier >= 2)
+        .max_by(|a, b| {
+            a.1.tier
+                .cmp(&b.1.tier)
+                .then_with(|| b.1.latency_ms.cmp(&a.1.latency_ms))
+        })
+        .map(|(k, _)| k.as_str());
+
     let selected_label = app
         .selected_strategy_obj()
-        .map(|s| s.display_name.clone())
+        .map(|s| {
+            if let Some(sc) = app.autotest_results.get(&s.file_name) {
+                if sc.tier >= 2 {
+                    return format!("{} • {} мс", s.display_name, sc.latency_ms);
+                }
+            }
+            s.display_name.clone()
+        })
         .unwrap_or_else(|| "Сначала выберите папку zapret".to_string());
 
     let mut newly_selected: Option<String> = None;
@@ -523,6 +542,9 @@ fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
                 ui.set_min_width((avail_w - 16.0).max(200.0));
                 for item in &app.strategies {
                     let is_selected = app.selected_strategy.as_deref() == Some(&item.file_name);
+                    let score = app.autotest_results.get(&item.file_name);
+                    let is_best = best_file == Some(item.file_name.as_str());
+
                     let row_bg = if is_selected {
                         Color32::from_rgba_unmultiplied(16, 185, 129, 38)
                     } else {
@@ -537,17 +559,26 @@ fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
                     let bg_idx = ui.painter().add(egui::Shape::Noop);
                     let resp = Frame::new()
                         .fill(row_bg)
+                        .stroke(if is_best && !is_selected {
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 75))
+                        } else {
+                            Stroke::NONE
+                        })
                         .corner_radius(CornerRadius::same(7))
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.set_width((avail_w - 42.0).max(160.0));
-                                ui.label(
-                                    RichText::new(&item.display_name).size(12.5).color(text_c),
-                                );
+                                let display = if is_best {
+                                    format!("★ {}", item.display_name)
+                                } else {
+                                    item.display_name.clone()
+                                };
+                                ui.label(RichText::new(display).size(12.5).color(text_c));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
                                         pill_badge(
                                             ui,
                                             &item.engine,
@@ -563,12 +594,39 @@ fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
                                                 TEXT_MUTED
                                             },
                                         );
+                                        if let Some(sc) = score {
+                                            let (badge_text, bg, fg) = if sc.tier >= 2 {
+                                                (
+                                                    format!("{} мс", sc.latency_ms),
+                                                    Color32::from_rgba_unmultiplied(16, 185, 129, 40),
+                                                    ACCENT_MINT,
+                                                )
+                                            } else {
+                                                (
+                                                    format!("~{} мс", sc.latency_ms),
+                                                    Color32::from_rgba_unmultiplied(245, 158, 11, 36),
+                                                    ACCENT_AMBER,
+                                                )
+                                            };
+                                            pill_badge(ui, &badge_text, bg, Color32::TRANSPARENT, fg);
+                                        }
                                     },
                                 );
                             });
                         })
                         .response
                         .interact(Sense::click());
+
+                    let resp = if let Some(sc) = score {
+                        let tier_desc = match sc.tier {
+                            3 => "Discord + YouTube + Media",
+                            2 => "Discord + YouTube",
+                            _ => "Частичная доступность",
+                        };
+                        resp.on_hover_text(format!("{tier_desc} • {} мс", sc.latency_ms))
+                    } else {
+                        resp
+                    };
 
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

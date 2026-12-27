@@ -1,8 +1,9 @@
-use crate::config::{save_config, AppConfig};
+use crate::config::{save_config, AppConfig, StrategyAutotestScore};
 use crate::probe::probe_for_autotest;
 use crate::process::{start_process, ProcessExitCallback, ProcessManager, ProcessStatus};
 use crate::strategy::{parse_strategy_bat, StrategyItem};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,7 @@ pub struct AutotestFinished {
     pub best_tier: u8,
     pub process: ProcessStatus,
     pub message: String,
+    pub results: BTreeMap<String, StrategyAutotestScore>,
 }
 
 pub struct AutotestController {
@@ -92,6 +94,7 @@ pub fn spawn_autotest(
     rt.spawn(async move {
         let total = strategies.len();
         let mut best: Option<CandidateScore> = None;
+        let mut results: BTreeMap<String, StrategyAutotestScore> = BTreeMap::new();
         let mut passed_count = 0usize;
         let mut tested_count = 0usize;
         let mut cancelled = false;
@@ -154,6 +157,14 @@ pub fn spawn_autotest(
             let tier = probe.tier();
 
             if tier > 0 {
+                let avg_ms = probe.avg_latency_ms().unwrap_or(9999);
+                results.insert(
+                    item.file_name.clone(),
+                    StrategyAutotestScore {
+                        tier,
+                        latency_ms: avg_ms,
+                    },
+                );
                 if tier >= 2 {
                     passed_count += 1;
                 }
@@ -161,7 +172,7 @@ pub fn spawn_autotest(
                     file_name: item.file_name.clone(),
                     display_name: item.display_name.clone(),
                     tier,
-                    avg_latency_ms: probe.avg_latency_ms().unwrap_or(9999),
+                    avg_latency_ms: avg_ms,
                     discord_ok: probe.discord.status == "online",
                     youtube_ok: probe.youtube.status == "online",
                 };
@@ -169,6 +180,14 @@ pub fn spawn_autotest(
                     best = Some(candidate);
                 }
             }
+        }
+
+        // Сохраняем результаты всех рабочих стратегий в config.json,
+        // чтобы они отображались в списке стратегий и в меню трея.
+        if !results.is_empty() {
+            let mut cfg = config.lock().unwrap();
+            cfg.last_autotest_results = results.clone();
+            let _ = save_config(&config_path, &cfg);
         }
 
         // Apply best candidate if found and not cancelled; otherwise stop cleanly.
@@ -249,6 +268,7 @@ pub fn spawn_autotest(
             best_tier: best.as_ref().map(|b| b.tier).unwrap_or(0),
             process: final_status,
             message,
+            results,
         };
         on_finished(finished);
     });

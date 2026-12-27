@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod autostart;
 pub mod autotest;
 pub mod backend;
 pub mod bundled;
@@ -16,13 +17,20 @@ pub mod ui;
 
 use crate::backend::AppCore;
 use crate::single_instance::SingleInstanceGuard;
-use crate::tray::{load_window_icon_rgba, TrayAction, TrayController};
+use crate::tray::{load_window_icon_rgba, TrayAction, TrayController, TrayVisualState};
 use crate::ui::ZapretApp;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
     let (core, ui_rx) = AppCore::new();
+    let initial = core.initial_snapshot();
+
+    let launched_via_autostart = std::env::args().any(|a| a == "--autostart");
+    let start_hidden = launched_via_autostart && initial.start_minimized;
+    if start_hidden {
+        core.window_visible.store(false, Ordering::SeqCst);
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Zapret UI")
@@ -31,7 +39,8 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
         .with_resizable(false)
         .with_maximize_button(false)
         .with_decorations(false)
-        .with_transparent(false);
+        .with_transparent(false)
+        .with_visible(!start_hidden);
 
     if let Some((rgba, w, h)) = load_window_icon_rgba() {
         viewport = viewport.with_icon(Arc::new(egui::IconData {
@@ -65,15 +74,19 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
 
             // Создаём системный трей в UI-потоке (где уже активен Win32 message loop winit).
             let snap = core_for_run.initial_snapshot();
-            let is_running = snap.process.state == "running";
+            let visual_state = TrayVisualState::from_status(
+                &snap.process.state,
+                core_for_run.autotest.running.load(Ordering::SeqCst),
+            );
             let visible_for_handler = Arc::clone(&core_for_run.window_visible);
             let minimized_for_handler = Arc::clone(&core_for_run.window_minimized);
             let core_for_tray = Arc::clone(&core_for_run);
 
             let tray = TrayController::new(
-                is_running,
+                visual_state,
                 &snap.strategies,
                 snap.selected_strategy.as_deref(),
+                &snap.autotest_results,
                 Arc::new(move |action| match action {
                     TrayAction::ShowWindow => {
                         core_for_tray.wake_window_show();
@@ -89,6 +102,12 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
                     }
                     TrayAction::ToggleBypass => {
                         core_for_tray.spawn_toggle_from_tray();
+                    }
+                    TrayAction::RestartBypass => {
+                        core_for_tray.spawn_restart_zapret();
+                    }
+                    TrayAction::ToggleAutotest => {
+                        core_for_tray.spawn_toggle_autotest_from_tray();
                     }
                     TrayAction::SelectStrategy(file_name) => {
                         core_for_tray.spawn_select_strategy(file_name, true);

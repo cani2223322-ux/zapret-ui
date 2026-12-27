@@ -207,46 +207,6 @@ pub fn render_filters_tab(app: &mut ZapretApp, ui: &mut Ui) {
             });
 
             ui.add_space(6.0);
-
-            // 5. Тумблер «Сворачивать в трей»
-            glass_card_full(ui, None, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Сворачивать в трей")
-                                .size(13.0)
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new("При нажатии «×» прятать окно в системный трей")
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut val = app.minimize_to_tray;
-                        if toggle_switch(ui, &mut val, true).changed() {
-                            match app.core.set_minimize_to_tray(val) {
-                                Ok(saved) => {
-                                    app.minimize_to_tray = saved;
-                                    app.show_toast(
-                                        if saved {
-                                            "Закрытие сворачивает в трей"
-                                        } else {
-                                            "Закрытие завершает приложение"
-                                        },
-                                        false,
-                                    );
-                                }
-                                Err(err) => app.show_toast(err, true),
-                            }
-                        }
-                    });
-                });
-            });
-
-            ui.add_space(6.0);
         });
 }
 
@@ -510,6 +470,131 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(2.0);
+
+            // 0. Приложение и автозапуск
+            glass_card_full(ui, None, |ui| {
+                ui.label(
+                    RichText::new("Приложение и автозапуск")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(6.0);
+
+                // 1) Запускать с Windows (Планировщик задач без UAC)
+                {
+                    let mut val = app.autostart_with_windows;
+                    let enabled = app.is_admin && !app.autostart_busy;
+                    let tip = if !app.is_admin {
+                        Some("Требуются права администратора")
+                    } else {
+                        None
+                    };
+                    if setting_toggle_row(
+                        ui,
+                        "Запускать с Windows",
+                        "Автозапуск с правами админа без окна UAC",
+                        &mut val,
+                        enabled,
+                        tip,
+                    ) {
+                        app.autostart_busy = true;
+                        app.core.spawn_set_autostart_with_windows(val);
+                    }
+                }
+
+                row_divider(ui);
+
+                // 2) Скрывать в трей при автозапуске
+                {
+                    let mut val = app.start_minimized;
+                    if setting_toggle_row(
+                        ui,
+                        "Скрывать в трей при автозапуске",
+                        "Стартовать сразу в системном трее при входе в Windows",
+                        &mut val,
+                        true,
+                        None,
+                    ) {
+                        match app.core.set_start_minimized(val) {
+                            Ok(saved) => {
+                                app.start_minimized = saved;
+                                app.show_toast(
+                                    if saved {
+                                        "При автозапуске окно будет скрыто в трей"
+                                    } else {
+                                        "При автозапуске окно откроется сразу"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(err) => app.show_toast(err, true),
+                        }
+                    }
+                }
+
+                row_divider(ui);
+
+                // 3) Автовключение обхода
+                {
+                    let mut val = app.auto_start_bypass;
+                    if setting_toggle_row(
+                        ui,
+                        "Автовключение обхода",
+                        "Автоматически запускать стратегию при старте приложения",
+                        &mut val,
+                        true,
+                        None,
+                    ) {
+                        match app.core.set_auto_start_bypass(val) {
+                            Ok(saved) => {
+                                app.auto_start_bypass = saved;
+                                app.show_toast(
+                                    if saved {
+                                        "Обход будет включаться автоматически"
+                                    } else {
+                                        "Автовключение обхода отключено"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(err) => app.show_toast(err, true),
+                        }
+                    }
+                }
+
+                row_divider(ui);
+
+                // 4) Сворачивать в трей по «×»
+                {
+                    let mut val = app.minimize_to_tray;
+                    if setting_toggle_row(
+                        ui,
+                        "Сворачивать в трей по «×»",
+                        "При нажатии «×» прятать окно в системный трей",
+                        &mut val,
+                        true,
+                        None,
+                    ) {
+                        match app.core.set_minimize_to_tray(val) {
+                            Ok(saved) => {
+                                app.minimize_to_tray = saved;
+                                app.show_toast(
+                                    if saved {
+                                        "Закрытие сворачивает в трей"
+                                    } else {
+                                        "Закрытие завершает приложение"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(err) => app.show_toast(err, true),
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(7.0);
 
             // 1. Автообновление Zapret UI
             glass_card_full(ui, None, |ui| {
@@ -1092,6 +1177,61 @@ fn status_box(ui: &mut Ui, msg: &str) {
             ui.set_width((full_w - 20.0).max(100.0));
             ui.add(egui::Label::new(RichText::new(msg).size(11.5).color(ACCENT_SKY)).wrap());
         });
+}
+
+fn row_divider(ui: &mut Ui) {
+    ui.add_space(5.0);
+    let y = ui.cursor().top();
+    ui.painter().line_segment(
+        [
+            egui::Pos2::new(ui.cursor().left(), y),
+            egui::Pos2::new(ui.cursor().left() + ui.available_width(), y),
+        ],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 14)),
+    );
+    ui.add_space(5.0);
+}
+
+fn setting_toggle_row(
+    ui: &mut Ui,
+    title: &str,
+    desc: &str,
+    value: &mut bool,
+    enabled: bool,
+    tooltip: Option<&str>,
+) -> bool {
+    let mut changed = false;
+    let total_w = ui.available_width();
+    let text_w = (total_w - 52.0).max(120.0);
+
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(title).size(12.2).strong().color(if enabled {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                }));
+                ui.add(
+                    egui::Label::new(RichText::new(desc).size(11.0).color(TEXT_SECONDARY)).wrap(),
+                );
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut resp = toggle_switch(ui, value, enabled);
+            if let Some(tip) = tooltip {
+                resp = resp.on_hover_text(tip);
+            }
+            if resp.changed() {
+                changed = true;
+            }
+        });
+    });
+
+    changed
 }
 
 fn info_banner(ui: &mut Ui, msg: &str, color: Color32) {

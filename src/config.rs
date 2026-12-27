@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,11 +10,23 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrategyAutotestScore {
+    pub tier: u8, // 3 = Discord+YT+Media, 2 = Discord+YT, 1 = partial
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     pub zapret_dir: Option<String>,
     pub last_strategy: Option<String>,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub auto_start_bypass: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub last_autotest_results: BTreeMap<String, StrategyAutotestScore>,
 }
 
 impl Default for AppConfig {
@@ -22,11 +35,14 @@ impl Default for AppConfig {
             zapret_dir: None,
             last_strategy: None,
             minimize_to_tray: true,
+            auto_start_bypass: false,
+            start_minimized: false,
+            last_autotest_results: BTreeMap::new(),
         }
     }
 }
 
-/// Папка настроек `%APPDATA%\com.zapretui.app` (совместима с v0.1–v0.4).
+/// Папка настроек `%APPDATA%\com.zapretui.app` (совместима с v0.1–v0.5).
 pub fn app_config_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         if !appdata.trim().is_empty() {
@@ -44,7 +60,7 @@ pub fn app_config_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Локальная папка данных `%LOCALAPPDATA%\com.zapretui.app` (совместима с v0.1–v0.4).
+/// Локальная папка данных `%LOCALAPPDATA%\com.zapretui.app` (совместима с v0.1–v0.5).
 pub fn app_local_data_dir() -> Option<PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
@@ -149,10 +165,22 @@ mod tests {
         let root = unique_temp_dir("zapret_ui_cfg");
         let cfg_path = root.join("config.json");
 
+        let mut results = BTreeMap::new();
+        results.insert(
+            "general (ALT4).bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 94,
+            },
+        );
+
         let original = AppConfig {
             zapret_dir: Some(r"C:\Tools\zapret-discord-youtube".to_string()),
             last_strategy: Some("general (FAKE TLS AUTO).bat".to_string()),
             minimize_to_tray: true,
+            auto_start_bypass: true,
+            start_minimized: true,
+            last_autotest_results: results,
         };
 
         save_config(&cfg_path, &original).expect("config should save");
@@ -160,6 +188,22 @@ mod tests {
         assert_eq!(loaded, original);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_legacy_v0_5_config_with_defaults() {
+        let legacy = r#"{
+            "zapret_dir": "C:\\Tools\\zapret",
+            "last_strategy": "general.bat",
+            "minimize_to_tray": false
+        }"#;
+        let parsed: AppConfig = serde_json::from_str(legacy).expect("legacy json should parse");
+        assert_eq!(parsed.zapret_dir.as_deref(), Some(r"C:\Tools\zapret"));
+        assert_eq!(parsed.last_strategy.as_deref(), Some("general.bat"));
+        assert!(!parsed.minimize_to_tray);
+        assert!(!parsed.auto_start_bypass);
+        assert!(!parsed.start_minimized);
+        assert!(parsed.last_autotest_results.is_empty());
     }
 
     #[test]

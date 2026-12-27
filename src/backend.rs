@@ -3,7 +3,7 @@ use crate::autotest::{spawn_autotest, AutotestController, AutotestFinished, Auto
 use crate::bundled::{ensure_bundled_ready, find_bundled_source, BUNDLED_VERSION};
 use crate::config::{
     app_config_dir, app_local_data_dir, auto_detect_zapret_dir, load_config, save_config,
-    validate_zapret_dir, AppConfig,
+    validate_zapret_dir, AppConfig, StrategyAutotestScore,
 };
 use crate::filters::{
     read_filters_state, replace_active_fake, set_game_filter_mode, set_ipset_mode,
@@ -21,6 +21,8 @@ use crate::tools::{
     read_local_zapret_version, run_diagnostics, update_ipset_from_github,
     update_zapret_from_github, ActionResult, AppUpdateCheck, DiagnosticsReport, UpdateCheckResult,
 };
+use crate::tray::TrayVisualState;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -35,6 +37,10 @@ pub struct InitialSnapshot {
     pub bundled_version: String,
     pub local_version: String,
     pub minimize_to_tray: bool,
+    pub auto_start_bypass: bool,
+    pub start_minimized: bool,
+    pub autostart_with_windows: bool,
+    pub autotest_results: BTreeMap<String, StrategyAutotestScore>,
     pub strategies: Vec<StrategyItem>,
     pub selected_strategy: Option<String>,
     pub process: ProcessStatus,
@@ -108,10 +114,12 @@ pub enum UiEvent {
         result: Result<AppUpdateCheck, String>,
     },
     AppUpdateInstallResult(Result<ActionResult, String>),
+    AutostartUpdated(Result<bool, String>),
     SyncTray {
-        is_running: bool,
+        visual_state: TrayVisualState,
         strategies: Vec<StrategyItem>,
         selected_strategy: Option<String>,
+        autotest_results: BTreeMap<String, StrategyAutotestScore>,
     },
     RequestShowWindow,
     RequestExit,
@@ -236,6 +244,9 @@ impl AppCore {
             resolve_active_dir(&mut cfg, self.bundled_dir.as_deref(), &self.config_path);
         let selected_strategy = cfg.last_strategy.clone();
         let minimize_to_tray = cfg.minimize_to_tray;
+        let auto_start_bypass = cfg.auto_start_bypass;
+        let start_minimized = cfg.start_minimized;
+        let autotest_results = cfg.last_autotest_results.clone();
         drop(cfg);
 
         let local_version = resolved_dir
@@ -253,6 +264,10 @@ impl AppCore {
             bundled_version: BUNDLED_VERSION.to_string(),
             local_version,
             minimize_to_tray,
+            auto_start_bypass,
+            start_minimized,
+            autostart_with_windows: crate::autostart::is_autostart_enabled(),
+            autotest_results,
             strategies,
             selected_strategy,
             process,
@@ -283,16 +298,22 @@ impl AppCore {
     }
 
     pub fn sync_tray(&self) {
-        let is_running = self.process.lock().unwrap().status().state == "running";
-        let selected_strategy = self.config.lock().unwrap().last_strategy.clone();
+        let proc_state = self.process.lock().unwrap().status().state;
+        let autotest_active = self.autotest.running.load(Ordering::SeqCst);
+        let visual_state = TrayVisualState::from_status(&proc_state, autotest_active);
+        let (selected_strategy, autotest_results) = {
+            let cfg = self.config.lock().unwrap();
+            (cfg.last_strategy.clone(), cfg.last_autotest_results.clone())
+        };
         let strategies = self
             .current_effective_dir()
             .and_then(|d| scan_strategies(&d).ok())
             .unwrap_or_default();
         self.emit(UiEvent::SyncTray {
-            is_running,
+            visual_state,
             strategies,
             selected_strategy,
+            autotest_results,
         });
     }
 
@@ -383,6 +404,96 @@ impl AppCore {
         cfg.minimize_to_tray = enabled;
         save_config(&self.config_path, &cfg)?;
         Ok(enabled)
+    }
+
+    pub fn set_auto_start_bypass(&self, enabled: bool) -> Result<bool, String> {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.auto_start_bypass = enabled;
+        save_config(&self.config_path, &cfg)?;
+        Ok(enabled)
+    }
+
+    pub fn set_start_minimized(&self, enabled: bool) -> Result<bool, String> {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.start_minimized = enabled;
+        save_config(&self.config_path, &cfg)?;
+        Ok(enabled)
+    }
+
+    pub fn spawn_set_autostart_with_windows(self: &Arc<Self>, enabled: bool) {
+        let core = Arc::clone(self);
+        let is_admin = self.is_admin;
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                crate::autostart::set_autostart_enabled(enabled, is_admin)
+            })
+            .await
+            .map_err(|e| format!("Ошибка настройки автозапуска: {e}"))
+            .and_then(|r| r);
+            core.emit(UiEvent::AutostartUpdated(res));
+        });
+    }
+
+    pub fn spawn_restart_zapret(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
+            if core.autotest.running.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(dir) = core.current_effective_dir() else {
+                core.wake_window_show();
+                let st = core.process.lock().unwrap().set_error(
+                    None,
+                    "Папка со стратегиями zapret не найдена.".to_string(),
+                );
+                core.emit(UiEvent::ProcessChanged {
+                    status: st,
+                    refresh_services: false,
+                });
+                return;
+            };
+            let strat_opt = { core.config.lock().unwrap().last_strategy.clone() };
+            let Some(strat) = strat_opt else {
+                core.wake_window_show();
+                let st = core.process.lock().unwrap().set_error(
+                    None,
+                    "Выберите стратегию для запуска.".to_string(),
+                );
+                core.emit(UiEvent::ProcessChanged {
+                    status: st,
+                    refresh_services: false,
+                });
+                return;
+            };
+            let st = core.start_selected_strategy(&dir, strat).await;
+            if st.state == "error" {
+                core.wake_window_show();
+            }
+            let refresh = st.state == "running";
+            core.emit(UiEvent::ProcessChanged {
+                status: st,
+                refresh_services: refresh,
+            });
+        });
+    }
+
+    pub fn spawn_toggle_autotest_from_tray(self: &Arc<Self>) {
+        if self.autotest.running.load(Ordering::SeqCst) {
+            self.cancel_autotest();
+            return;
+        }
+        let core = Arc::clone(self);
+        if let Err(err) = core.start_autotest() {
+            core.wake_window_show();
+            let strat = core.config.lock().unwrap().last_strategy.clone();
+            let st = core.process.lock().unwrap().set_error(strat, err);
+            core.sync_tray();
+            core.emit(UiEvent::ProcessChanged {
+                status: st,
+                refresh_services: false,
+            });
+        }
     }
 
     pub fn spawn_check_services(self: &Arc<Self>) {
@@ -634,6 +745,7 @@ impl AppCore {
 
         let mut cfg = self.config.lock().unwrap();
         cfg.zapret_dir = Some(dir.to_string_lossy().to_string());
+        cfg.last_autotest_results.clear();
         ensure_selected_strategy(&mut cfg, &strategies);
         save_config(&self.config_path, &cfg)?;
         let selected_strategy = cfg.last_strategy.clone();
@@ -682,6 +794,7 @@ impl AppCore {
 
                 let mut cfg = core.config.lock().unwrap();
                 cfg.zapret_dir = None;
+                cfg.last_autotest_results.clear();
                 ensure_selected_strategy(&mut cfg, &strategies);
                 save_config(&core.config_path, &cfg)?;
                 let selected_strategy = cfg.last_strategy.clone();
@@ -734,6 +847,8 @@ impl AppCore {
 
         self.autotest.cancel.store(false, Ordering::SeqCst);
         let total = strategies.len();
+        // Сразу переключаем иконку трея в голубое состояние Testing.
+        self.sync_tray();
 
         let core_prog = Arc::clone(self);
         let on_progress = Arc::new(move |p: AutotestProgress| {

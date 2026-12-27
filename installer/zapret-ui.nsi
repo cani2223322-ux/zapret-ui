@@ -163,6 +163,8 @@ Section "Uninstall"
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM winws.exe'
   Pop $0
+  nsExec::ExecToLog 'schtasks /Delete /TN ZapretUI_AutoStart /F'
+  Pop $0
   Sleep 350
 
   Delete "$DESKTOP\${APP_NAME}.lnk"
