@@ -24,7 +24,7 @@ fn xml_escape(input: &str) -> String {
 }
 
 pub fn build_task_xml(exe_path: &Path, working_dir: &Path) -> String {
-    let exe = xml_escape(&exe_path.to_string_lossy());
+    let exe = xml_escape(&format!("\"{}\"", exe_path.to_string_lossy()));
     let dir = xml_escape(&working_dir.to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -79,12 +79,20 @@ pub fn is_autostart_enabled() -> bool {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    Command::new("schtasks")
-        .args(["/Query", "/TN", TASK_NAME])
+    let Ok(out) = Command::new("schtasks")
+        .args(["/Query", "/TN", TASK_NAME, "/FO", "LIST"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = crate::tools::decode_console_output(&out.stdout).to_lowercase();
+    !text
+        .lines()
+        .any(|line| line.contains("disabled") || line.contains("отключено"))
 }
 
 #[cfg(not(windows))]
@@ -200,7 +208,7 @@ mod tests {
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
         assert!(xml.contains("<Arguments>--autostart</Arguments>"));
-        assert!(xml.contains(r"C:\Program Files\A &amp; B &lt;UI&gt;\zapret-ui.exe"));
+        assert!(xml.contains(r"&quot;C:\Program Files\A &amp; B &lt;UI&gt;\zapret-ui.exe&quot;"));
         assert!(xml.contains(r"C:\Program Files\A &amp; B &lt;UI&gt;"));
     }
 }

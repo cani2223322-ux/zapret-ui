@@ -220,6 +220,16 @@ impl ProcessManager {
     }
 }
 
+fn trim_leading_utf8_continuations(buf: &mut Vec<u8>) {
+    let mut drop_n = 0usize;
+    while drop_n < 3 && drop_n < buf.len() && (buf[drop_n] & 0xC0) == 0x80 {
+        drop_n += 1;
+    }
+    if drop_n > 0 {
+        buf.drain(..drop_n);
+    }
+}
+
 /// Читает pipe дочернего процесса до EOF, сохраняя только последние `PIPE_TAIL_LIMIT` байт,
 /// чтобы процесс никогда не блокировался на заполненном Windows pipe-буфере (~4 КБ).
 fn spawn_pipe_drain<R: Read + Send + 'static>(mut pipe: R, buf_arc: PipeTailBuf) -> JoinHandle<()> {
@@ -233,12 +243,16 @@ fn spawn_pipe_drain<R: Read + Send + 'static>(mut pipe: R, buf_arc: PipeTailBuf)
                         if n >= PIPE_TAIL_LIMIT {
                             buf.clear();
                             buf.extend_from_slice(&chunk[n - PIPE_TAIL_LIMIT..n]);
+                            trim_leading_utf8_continuations(&mut buf);
                         } else {
                             let overflow = (buf.len() + n).saturating_sub(PIPE_TAIL_LIMIT);
                             if overflow > 0 {
                                 buf.drain(..overflow);
+                                buf.extend_from_slice(&chunk[..n]);
+                                trim_leading_utf8_continuations(&mut buf);
+                            } else {
+                                buf.extend_from_slice(&chunk[..n]);
                             }
-                            buf.extend_from_slice(&chunk[..n]);
                         }
                     }
                 }
@@ -553,5 +567,16 @@ mod tests {
 
         manager.lock().unwrap().clear_logs();
         assert!(manager.lock().unwrap().recent_logs().is_empty());
+    }
+
+    #[test]
+    fn trim_leading_utf8_continuations_keeps_valid_cyrillic_utf8() {
+        let text = "Привет";
+        let bytes = text.as_bytes();
+        // Отрезаем первый байт 2-байтовой буквы 'П' (0xD0 0x9F), остаётся 0x9F + "ривет"
+        let mut sliced = bytes[1..].to_vec();
+        assert!(std::str::from_utf8(&sliced).is_err());
+        trim_leading_utf8_continuations(&mut sliced);
+        assert_eq!(std::str::from_utf8(&sliced).unwrap(), "ривет");
     }
 }

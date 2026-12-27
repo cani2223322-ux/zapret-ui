@@ -22,8 +22,8 @@ use crate::tools::{
     download_app_installer, read_local_zapret_version, run_diagnostics, update_ipset_from_github,
     update_zapret_from_github, ActionResult, AppUpdateCheck, DiagnosticsReport, UpdateCheckResult,
 };
-use crate::tray::TrayVisualState;
-use std::collections::BTreeMap;
+use crate::tray::{TrayController, TrayVisualState};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -81,8 +81,12 @@ pub enum UiEvent {
     },
     DirChanged(Result<ZapretDirSnapshot, String>),
     DirPickerCancelled,
-    ServicesChecked(ServicesProbeResult),
+    ServicesChecked {
+        seq: u64,
+        result: ServicesProbeResult,
+    },
     AutotestProgress(AutotestProgress),
+    AutotestCancelling,
     AutotestFinished(AutotestFinished),
     FiltersLoaded(Result<FiltersState, String>),
     FilterUpdated(Result<FilterUpdateOutcome, String>),
@@ -130,12 +134,6 @@ pub enum UiEvent {
     },
     AppUpdateInstallResult(Result<ActionResult, String>),
     AutostartUpdated(Result<bool, String>),
-    SyncTray {
-        visual_state: TrayVisualState,
-        strategies: Vec<StrategyItem>,
-        selected_strategy: Option<String>,
-        autotest_results: BTreeMap<String, StrategyAutotestScore>,
-    },
     RequestShowWindow,
     RequestExit,
 }
@@ -151,9 +149,10 @@ pub struct AppCore {
     pub window_visible: Arc<AtomicBool>,
     pub window_minimized: Arc<AtomicBool>,
     pub is_admin: bool,
-    process_op_lock: tokio::sync::Mutex<()>,
+    process_op_lock: Arc<tokio::sync::Mutex<()>>,
     ui_tx: mpsc::Sender<UiEvent>,
     egui_ctx: OnceLock<egui::Context>,
+    tray: OnceLock<TrayController>,
 }
 
 impl AppCore {
@@ -183,9 +182,10 @@ impl AppCore {
             window_visible: Arc::new(AtomicBool::new(true)),
             window_minimized: Arc::new(AtomicBool::new(false)),
             is_admin: admin::is_elevated(),
-            process_op_lock: tokio::sync::Mutex::new(()),
+            process_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             ui_tx,
             egui_ctx: OnceLock::new(),
+            tray: OnceLock::new(),
         });
 
         (core, ui_rx)
@@ -193,6 +193,10 @@ impl AppCore {
 
     pub fn bind_egui_ctx(&self, ctx: egui::Context) {
         let _ = self.egui_ctx.set(ctx);
+    }
+
+    pub fn bind_tray(&self, tray: TrayController) {
+        let _ = self.tray.set(tray);
     }
 
     pub fn emit(&self, ev: UiEvent) {
@@ -227,6 +231,9 @@ impl AppCore {
         if let Ok(mut guard) = self.process.lock() {
             guard.stop();
         }
+        if let Some(tray) = self.tray.get() {
+            tray.shutdown();
+        }
     }
 
     pub fn request_graceful_exit(&self) {
@@ -236,6 +243,7 @@ impl AppCore {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
         }
+        crate::single_instance::close_own_window_by_title("Zapret UI");
     }
 
     pub fn make_exit_callback(self: &Arc<Self>) -> ProcessExitCallback {
@@ -315,6 +323,9 @@ impl AppCore {
     }
 
     pub fn sync_tray(&self) {
+        let Some(tray) = self.tray.get() else {
+            return;
+        };
         let proc_state = self.process.lock().unwrap().status().state;
         let autotest_active = self.autotest.running.load(Ordering::SeqCst);
         let visual_state = TrayVisualState::from_status(&proc_state, autotest_active);
@@ -326,12 +337,7 @@ impl AppCore {
             .current_effective_dir()
             .and_then(|d| scan_strategies(&d).ok())
             .unwrap_or_default();
-        self.emit(UiEvent::SyncTray {
-            visual_state,
-            strategies,
-            selected_strategy,
-            autotest_results,
-        });
+        tray.refresh(visual_state, strategies, selected_strategy, autotest_results);
     }
 
     fn verify_launch_integrity(&self, zapret_dir: &Path) -> Result<(), String> {
@@ -465,6 +471,9 @@ impl AppCore {
             let mut last_wall = SystemTime::now();
             let mut consecutive_failures = 0u8;
             let mut restarted_same_once = false;
+            let mut was_running_last_tick = false;
+            let mut last_observed_strategy: Option<String> = None;
+            let mut tried_fallbacks: HashSet<String> = HashSet::new();
             let mut last_recovery_at: Option<Instant> = None;
 
             loop {
@@ -478,16 +487,44 @@ impl AppCore {
                 last_wall = now_wall;
                 let woke_from_sleep = wall_elapsed > Duration::from_secs(90);
 
-                let (enabled, is_running, testing) = {
-                    let cfg_enabled = core.config.lock().unwrap().auto_recover_bypass;
-                    let proc_running = core.process.lock().unwrap().status().state == "running";
+                let (enabled, proc_state, testing, current_strat_now) = {
+                    let cfg = core.config.lock().unwrap();
+                    let st = core.process.lock().unwrap().status().state;
                     let auto_testing = core.autotest.running.load(Ordering::SeqCst);
-                    (cfg_enabled, proc_running, auto_testing)
+                    (
+                        cfg.auto_recover_bypass,
+                        st,
+                        auto_testing,
+                        cfg.last_strategy.clone(),
+                    )
                 };
 
-                if !enabled || !is_running || testing || !core.is_admin {
+                if current_strat_now != last_observed_strategy {
+                    last_observed_strategy = current_strat_now;
                     consecutive_failures = 0;
                     restarted_same_once = false;
+                    tried_fallbacks.clear();
+                    last_recovery_at = None;
+                }
+
+                if !enabled || testing || !core.is_admin {
+                    was_running_last_tick = false;
+                    consecutive_failures = 0;
+                    restarted_same_once = false;
+                    tried_fallbacks.clear();
+                    continue;
+                }
+
+                let crashed_after_running = proc_state == "error" && was_running_last_tick;
+                if proc_state == "running" {
+                    was_running_last_tick = true;
+                } else if crashed_after_running {
+                    was_running_last_tick = false;
+                } else {
+                    was_running_last_tick = false;
+                    consecutive_failures = 0;
+                    restarted_same_once = false;
+                    tried_fallbacks.clear();
                     continue;
                 }
 
@@ -501,20 +538,29 @@ impl AppCore {
                     tokio::time::sleep(Duration::from_secs(4)).await;
                 }
 
-                let services = probe::check_services().await;
-                if services.discord.status == "online" || services.youtube.status == "online" {
-                    consecutive_failures = 0;
-                    restarted_same_once = false;
-                    continue;
-                }
+                if !crashed_after_running {
+                    let services = probe::check_services().await;
+                    if services.discord.status == "online" || services.youtube.status == "online" {
+                        consecutive_failures = 0;
+                        restarted_same_once = false;
+                        tried_fallbacks.clear();
+                        continue;
+                    }
 
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                if !woke_from_sleep && consecutive_failures < 2 {
-                    continue;
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if !woke_from_sleep && consecutive_failures < 2 {
+                        continue;
+                    }
                 }
 
                 if !probe::check_internet_alive().await {
                     consecutive_failures = 1;
+                    continue;
+                }
+
+                if core.autotest.running.load(Ordering::SeqCst)
+                    || core.force_exit.load(Ordering::SeqCst)
+                {
                     continue;
                 }
 
@@ -524,17 +570,19 @@ impl AppCore {
                 {
                     continue;
                 }
-                let (still_enabled, still_running, current_strat_opt, saved_results) = {
+                let (still_enabled, proc_state_now, current_strat_opt, saved_results) = {
                     let cfg = core.config.lock().unwrap();
-                    let proc_running = core.process.lock().unwrap().status().state == "running";
+                    let st = core.process.lock().unwrap().status().state;
                     (
                         cfg.auto_recover_bypass,
-                        proc_running,
+                        st,
                         cfg.last_strategy.clone(),
                         cfg.last_autotest_results.clone(),
                     )
                 };
-                if !still_enabled || !still_running {
+                if !still_enabled
+                    || (proc_state_now != "running" && !(crashed_after_running && proc_state_now == "error"))
+                {
                     continue;
                 }
 
@@ -549,26 +597,36 @@ impl AppCore {
                 let available_files: Vec<String> =
                     strategies.iter().map(|s| s.file_name.clone()).collect();
 
-                let (target, switched) = if !restarted_same_once {
+                let (target, switched) = if crashed_after_running || !restarted_same_once {
                     restarted_same_once = true;
                     (current_strat.clone(), false)
-                } else if let Some(fallback) =
-                    select_fallback_strategy(&current_strat, &saved_results, &available_files)
-                {
-                    {
-                        let mut cfg = core.config.lock().unwrap();
-                        cfg.last_strategy = Some(fallback.clone());
-                        let _ = save_config(&core.config_path, &cfg);
-                    }
-                    restarted_same_once = false;
-                    (fallback, true)
                 } else {
-                    (current_strat.clone(), false)
+                    tried_fallbacks.insert(current_strat.clone());
+                    if let Some(fallback) = select_fallback_strategy(
+                        &current_strat,
+                        &saved_results,
+                        &available_files,
+                        &tried_fallbacks,
+                    ) {
+                        {
+                            let mut cfg = core.config.lock().unwrap();
+                            cfg.last_strategy = Some(fallback.clone());
+                            let _ = save_config(&core.config_path, &cfg);
+                        }
+                        last_observed_strategy = Some(fallback.clone());
+                        restarted_same_once = false;
+                        (fallback, true)
+                    } else {
+                        // Все альтернативы исчерпаны — не пинг-понгить между ними.
+                        tried_fallbacks.clear();
+                        (current_strat.clone(), false)
+                    }
                 };
 
                 let status = core.start_selected_strategy(&dir, target.clone()).await;
                 last_recovery_at = Some(Instant::now());
                 consecutive_failures = 0;
+                was_running_last_tick = status.state == "running";
 
                 let display_name = strategies
                     .iter()
@@ -580,6 +638,8 @@ impl AppCore {
                     "Автовосстановление не удалось — проверьте стратегию".to_string()
                 } else if switched {
                     format!("Автовосстановление: переключено на {display_name}")
+                } else if crashed_after_running {
+                    "Обход перезапущен после сбоя процесса".to_string()
                 } else if woke_from_sleep {
                     "Обход перезапущен после выхода из сна".to_string()
                 } else {
@@ -614,6 +674,9 @@ impl AppCore {
     pub fn spawn_restart_zapret(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 return;
@@ -657,7 +720,9 @@ impl AppCore {
 
     pub fn spawn_toggle_autotest_from_tray(self: &Arc<Self>) {
         if self.autotest.running.load(Ordering::SeqCst) {
-            self.cancel_autotest();
+            if self.cancel_autotest() {
+                self.emit(UiEvent::AutotestCancelling);
+            }
             return;
         }
         let core = Arc::clone(self);
@@ -673,17 +738,25 @@ impl AppCore {
         }
     }
 
-    pub fn spawn_check_services(self: &Arc<Self>) {
+    pub fn spawn_check_services(self: &Arc<Self>, seq: u64) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
-            let res = probe::check_services().await;
-            core.emit(UiEvent::ServicesChecked(res));
+            let result = probe::check_services().await;
+            core.emit(UiEvent::ServicesChecked { seq, result });
         });
     }
 
     pub fn spawn_toggle_zapret(self: &Arc<Self>, enable: bool, show_window_on_error: bool) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                let st = core.process.lock().unwrap().status();
+                core.emit(UiEvent::ProcessChanged {
+                    status: st,
+                    refresh_services: false,
+                });
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 let st = core.process.lock().unwrap().status();
@@ -775,6 +848,22 @@ impl AppCore {
     ) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                let current = core
+                    .config
+                    .lock()
+                    .unwrap()
+                    .last_strategy
+                    .clone()
+                    .unwrap_or(file_name);
+                let st = core.process.lock().unwrap().status();
+                core.emit(UiEvent::StrategySelected {
+                    file_name: current,
+                    status: st,
+                    refresh_services: false,
+                });
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 let current = core
@@ -868,6 +957,10 @@ impl AppCore {
     pub fn spawn_pick_zapret_dir(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::DirPickerCancelled);
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::DirPickerCancelled);
@@ -947,6 +1040,10 @@ impl AppCore {
     pub fn spawn_use_bundled(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::DirPickerCancelled);
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::DirPickerCancelled);
@@ -1013,6 +1110,12 @@ impl AppCore {
             return Err("Не найдено ни одной стратегии для проверки.".to_string());
         }
 
+        let op_guard = self
+            .process_op_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "Дождитесь завершения текущей операции с обходом.".to_string())?;
+
         if self
             .autotest
             .running
@@ -1034,7 +1137,7 @@ impl AppCore {
 
         let core_fin = Arc::clone(self);
         let on_finished = Arc::new(move |fin: AutotestFinished| {
-            // Исправление бага #2: всегда синхронизируем системный трей после завершения автоподбора!
+            // Всегда синхронизируем системный трей после завершения автоподбора!
             core_fin.sync_tray();
             core_fin.emit(UiEvent::AutotestFinished(fin));
         });
@@ -1053,6 +1156,7 @@ impl AppCore {
             on_progress,
             on_finished,
             Some(exit_cb),
+            op_guard,
         );
 
         Ok(total)
@@ -1081,6 +1185,12 @@ impl AppCore {
     pub fn spawn_set_game_filter(self: &Arc<Self>, mode: String, label: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::FilterUpdated(Err(
@@ -1110,6 +1220,12 @@ impl AppCore {
     pub fn spawn_set_ipset_filter(self: &Arc<Self>, mode: String, label: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::FilterUpdated(Err(
@@ -1139,6 +1255,12 @@ impl AppCore {
     pub fn spawn_set_youtube_ws(self: &Arc<Self>, mode: String, label: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::FilterUpdated(Err(
@@ -1173,6 +1295,12 @@ impl AppCore {
     ) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::FilterUpdated(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::FilterUpdated(Err(
@@ -1213,6 +1341,14 @@ impl AppCore {
     pub fn spawn_save_user_list(self: &Arc<Self>, kind: String, content: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::UserListSaved {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    restarted: false,
+                });
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::UserListSaved {
@@ -1244,6 +1380,14 @@ impl AppCore {
     pub fn spawn_add_user_list_entry(self: &Arc<Self>, kind: String, entry: String) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::UserListEntryAdded {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    restarted: false,
+                });
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::UserListEntryAdded {
@@ -1280,6 +1424,14 @@ impl AppCore {
     ) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::UserListBatchAdded {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    restarted: false,
+                });
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::UserListBatchAdded {
@@ -1375,6 +1527,14 @@ impl AppCore {
     pub fn spawn_update_zapret(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::ZapretUpdated {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    snapshot: None,
+                    filters: None,
+                });
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::ZapretUpdated {
@@ -1439,6 +1599,15 @@ impl AppCore {
     pub fn spawn_update_ipset(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::IpsetUpdated {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    filters: None,
+                    restarted: false,
+                });
+                return;
+            }
             let _op = core.process_op_lock.lock().await;
             if core.autotest.running.load(Ordering::SeqCst) {
                 core.emit(UiEvent::IpsetUpdated {
@@ -1596,12 +1765,14 @@ pub(crate) fn select_fallback_strategy(
     current: &str,
     results: &BTreeMap<String, StrategyAutotestScore>,
     available_files: &[String],
+    excluded: &HashSet<String>,
 ) -> Option<String> {
     results
         .iter()
         .filter(|(name, score)| {
             score.tier >= 2
                 && name.as_str() != current
+                && !excluded.contains(name.as_str())
                 && available_files.iter().any(|f| f == *name)
         })
         .max_by(|(a_name, a_score), (b_name, b_score)| {
@@ -1672,12 +1843,23 @@ mod tests {
             "fast_t2.bat".to_string(),
         ];
 
+        let mut excluded = HashSet::new();
         assert_eq!(
-            select_fallback_strategy("current.bat", &results, &available).as_deref(),
+            select_fallback_strategy("current.bat", &results, &available, &excluded).as_deref(),
             Some("fast_t3.bat")
         );
+        excluded.insert("fast_t3.bat".to_string());
         assert_eq!(
-            select_fallback_strategy("current.bat", &results, &["partial.bat".to_string()]),
+            select_fallback_strategy("current.bat", &results, &available, &excluded).as_deref(),
+            Some("slow_t3.bat")
+        );
+        assert_eq!(
+            select_fallback_strategy(
+                "current.bat",
+                &results,
+                &["partial.bat".to_string()],
+                &excluded
+            ),
             None
         );
     }

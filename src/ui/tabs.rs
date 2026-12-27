@@ -343,7 +343,7 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
     let mut trigger_check_site = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let btn_reserve = if is_ipset { 88.0 } else { 176.0 };
+        let btn_reserve = if is_ipset { 98.0 } else { 196.0 };
         let input_w = (ui.available_width() - btn_reserve).max(110.0);
         let te = ui.add_enabled(
             controls_enabled,
@@ -386,7 +386,7 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
         }
     }
 
-    if trigger_quick_add {
+    if trigger_quick_add && controls_enabled {
         let entry = app.quick_add_input.trim().to_string();
         if !entry.is_empty() {
             if app.is_list_dirty() {
@@ -440,16 +440,6 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
                 .show(ui, |ui| {
                     ui.set_width((full_w - 18.0).max(120.0));
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        status_dot(ui, dot_c, 7.0);
-                        ui.label(
-                            RichText::new(&res.domain)
-                                .monospace()
-                                .size(11.2)
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(RichText::new(&status_text).size(11.0).color(text_c));
-
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if ui
@@ -480,6 +470,29 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                     ACCENT_MINT,
                                 );
                             }
+
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                status_dot(ui, dot_c, 7.0);
+                                let full_tip = format!("{} — {}", res.domain, status_text);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&res.domain)
+                                            .monospace()
+                                            .size(11.2)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&full_tip);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&status_text).size(11.0).color(text_c),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&full_tip);
+                            });
                         });
                     });
                 });
@@ -506,8 +519,8 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
         ui.add_space(6.0);
         let mut clicked_preset: Option<(&'static str, Vec<String>)> = None;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-            ui.label(RichText::new("Пресеты:").size(11.0).color(TEXT_MUTED));
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
             for preset in DOMAIN_PRESETS {
                 let all_present = preset
                     .domains
@@ -530,13 +543,13 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
                 };
                 let chip = egui::Button::new(
                     RichText::new(text)
-                        .size(10.8)
+                        .size(10.5)
                         .color(if controls_enabled { text_c } else { TEXT_MUTED }),
                 )
                 .fill(fill)
                 .stroke(Stroke::new(1.0, stroke))
                 .corner_radius(CornerRadius::same(99))
-                .min_size(Vec2::new(0.0, 22.0));
+                .min_size(Vec2::new(0.0, 21.0));
 
                 let tip = if all_present {
                     format!("Все домены уже в списке:\n{}", preset.domains.join("\n"))
@@ -573,7 +586,7 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
 
     ui.add_space(8.0);
 
-    let avail_h = (ui.available_height() - 4.0).max(200.0);
+    let avail_h = (ui.available_height() - 4.0).max(150.0);
     glass_card_full(ui, None, |ui| {
         ui.set_min_height(avail_h - 20.0);
         let live_count = count_entries(&app.list_editor_text);
@@ -605,7 +618,7 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
 
         ui.add_space(6.0);
 
-        let editor_h = (ui.available_height() - 40.0).max(140.0);
+        let editor_h = (ui.available_height() - 40.0).max(100.0);
         Frame::new()
             .fill(INPUT_BG)
             .stroke(Stroke::new(1.0, CARD_BORDER))
@@ -1321,12 +1334,15 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
                                     if app.engine_log_text.trim().is_empty() {
+                                        let empty_hint = if app.process.state == "running" {
+                                            "Движок запущен, новых сообщений в stdout/stderr пока нет."
+                                        } else {
+                                            "Лог пуст — запустите обход, чтобы увидеть вывод движка."
+                                        };
                                         ui.label(
-                                            RichText::new(
-                                                "Лог пуст — запустите обход, чтобы увидеть вывод движка.",
-                                            )
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
+                                            RichText::new(empty_hint)
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
                                         );
                                     } else {
                                         ui.add(

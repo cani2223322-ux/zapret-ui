@@ -1,9 +1,9 @@
 use crate::config::StrategyAutotestScore;
 use crate::strategy::StrategyItem;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 pub const APP_ICON_32_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 pub const APP_ICON_128_PNG: &[u8] = include_bytes!("../icons/128x128.png");
@@ -52,9 +52,63 @@ pub enum TrayAction {
     Exit,
 }
 
+enum TrayCommand {
+    Refresh {
+        state: TrayVisualState,
+        strategies: Vec<StrategyItem>,
+        selected_strategy: Option<String>,
+        scores: BTreeMap<String, StrategyAutotestScore>,
+    },
+    Shutdown,
+}
+
+#[cfg(windows)]
+struct WakeEventGuard {
+    handle: usize,
+}
+
+#[cfg(windows)]
+impl WakeEventGuard {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let h = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if h.is_null() {
+            None
+        } else {
+            Some(Self { handle: h as usize })
+        }
+    }
+
+    fn signal(&self) {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::SetEvent;
+        if self.handle != 0 {
+            unsafe {
+                let _ = SetEvent(self.handle as HANDLE);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WakeEventGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        if self.handle != 0 {
+            unsafe {
+                CloseHandle(self.handle as HANDLE);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+/// Контроллер системного трея в выделенном потоке с собственным Win32 message loop.
+/// Полностью `Send + Sync`: обновляется мгновенно из любого потока, даже когда окно `eframe` скрыто.
 pub struct TrayController {
-    tray: Mutex<Option<TrayIcon>>,
-    last_state: Mutex<TrayVisualState>,
+    tx: mpsc::Sender<TrayCommand>,
+    #[cfg(windows)]
+    wake_event: Arc<WakeEventGuard>,
 }
 
 impl TrayController {
@@ -65,96 +119,243 @@ impl TrayController {
         scores: &BTreeMap<String, StrategyAutotestScore>,
         on_action: Arc<dyn Fn(TrayAction) + Send + Sync + 'static>,
     ) -> Result<Self, String> {
-        let icon = load_tray_icon(state)?;
-        let menu = build_tray_menu(state, strategies, selected_strategy, scores)?;
+        #[cfg(windows)]
+        let wake_event = Arc::new(
+            WakeEventGuard::new()
+                .ok_or_else(|| "Не удалось создать событие пробуждения системного трея.".to_string())?,
+        );
+        #[cfg(windows)]
+        let wake_for_thread = Arc::clone(&wake_event);
 
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip(format_tooltip(state, strategies, selected_strategy))
-            .with_icon(icon)
-            .with_menu_on_left_click(false)
-            .build()
-            .map_err(|e| format!("Не удалось создать иконку системного трея: {e}"))?;
+        let (tx, rx) = mpsc::channel::<TrayCommand>();
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
-        let on_tray_click = Arc::clone(&on_action);
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                on_tray_click(TrayAction::ToggleWindowVisibility);
-            }
-        }));
+        let init_strategies = strategies.to_vec();
+        let init_selected = selected_strategy.map(str::to_string);
+        let init_scores = scores.clone();
 
-        let on_menu = Arc::clone(&on_action);
-        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            let id = event.id.0.as_str();
-            if id == "tray_open" {
-                on_menu(TrayAction::ShowWindow);
-            } else if id == "tray_toggle" {
-                on_menu(TrayAction::ToggleBypass);
-            } else if id == "tray_restart" {
-                on_menu(TrayAction::RestartBypass);
-            } else if id == "tray_autotest" {
-                on_menu(TrayAction::ToggleAutotest);
-            } else if id == "tray_quit" {
-                on_menu(TrayAction::Exit);
-            } else if let Some(file_name) = id.strip_prefix("strat::") {
-                on_menu(TrayAction::SelectStrategy(file_name.to_string()));
-            }
-        })));
+        std::thread::Builder::new()
+            .name("zapret-ui-tray".to_string())
+            .spawn(move || {
+                let icon = match load_tray_icon(state) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let menu = match build_tray_menu(
+                    state,
+                    &init_strategies,
+                    init_selected.as_deref(),
+                    &init_scores,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+
+                let tray = match TrayIconBuilder::new()
+                    .with_menu(Box::new(menu))
+                    .with_tooltip(format_tooltip(
+                        state,
+                        &init_strategies,
+                        init_selected.as_deref(),
+                    ))
+                    .with_icon(icon)
+                    .with_menu_on_left_click(false)
+                    .build()
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = init_tx
+                            .send(Err(format!("Не удалось создать иконку системного трея: {e}")));
+                        return;
+                    }
+                };
+
+                let on_tray_click = Arc::clone(&on_action);
+                TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        on_tray_click(TrayAction::ToggleWindowVisibility);
+                    }
+                }));
+
+                let on_menu = Arc::clone(&on_action);
+                MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+                    let id = event.id.0.as_str();
+                    if id == "tray_open" {
+                        on_menu(TrayAction::ShowWindow);
+                    } else if id == "tray_toggle" {
+                        on_menu(TrayAction::ToggleBypass);
+                    } else if id == "tray_restart" {
+                        on_menu(TrayAction::RestartBypass);
+                    } else if id == "tray_autotest" {
+                        on_menu(TrayAction::ToggleAutotest);
+                    } else if id == "tray_quit" {
+                        on_menu(TrayAction::Exit);
+                    } else if let Some(file_name) = id.strip_prefix("strat::") {
+                        on_menu(TrayAction::SelectStrategy(file_name.to_string()));
+                    }
+                })));
+
+                let _ = init_tx.send(Ok(()));
+                let mut last_state = state;
+
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::Foundation::HANDLE;
+                    use windows_sys::Win32::System::Threading::INFINITE;
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage,
+                        MSG, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
+                    };
+
+                    let ev_handle = wake_for_thread.handle as HANDLE;
+                    let mut msg: MSG = unsafe { std::mem::zeroed() };
+                    let mut should_exit = false;
+
+                    while !should_exit {
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                TrayCommand::Refresh {
+                                    state: next_state,
+                                    strategies,
+                                    selected_strategy,
+                                    scores,
+                                } => {
+                                    if next_state != last_state {
+                                        last_state = next_state;
+                                        if let Ok(icon) = load_tray_icon(next_state) {
+                                            let _ = tray.set_icon(Some(icon));
+                                        }
+                                    }
+                                    if let Ok(menu) = build_tray_menu(
+                                        next_state,
+                                        &strategies,
+                                        selected_strategy.as_deref(),
+                                        &scores,
+                                    ) {
+                                        tray.set_menu(Some(Box::new(menu)));
+                                    }
+                                    let _ = tray.set_tooltip(Some(format_tooltip(
+                                        next_state,
+                                        &strategies,
+                                        selected_strategy.as_deref(),
+                                    )));
+                                }
+                                TrayCommand::Shutdown => {
+                                    should_exit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if should_exit {
+                            break;
+                        }
+
+                        unsafe {
+                            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0
+                            {
+                                if msg.message == WM_QUIT {
+                                    should_exit = true;
+                                    break;
+                                }
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                            if should_exit {
+                                break;
+                            }
+                            MsgWaitForMultipleObjects(1, &ev_handle, 0, INFINITE, QS_ALLINPUT);
+                        }
+                    }
+                }
+
+                #[cfg(not(windows))]
+                {
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            TrayCommand::Refresh {
+                                state: next_state,
+                                strategies,
+                                selected_strategy,
+                                scores,
+                            } => {
+                                if next_state != last_state {
+                                    last_state = next_state;
+                                    if let Ok(icon) = load_tray_icon(next_state) {
+                                        let _ = tray.set_icon(Some(icon));
+                                    }
+                                }
+                                if let Ok(menu) = build_tray_menu(
+                                    next_state,
+                                    &strategies,
+                                    selected_strategy.as_deref(),
+                                    &scores,
+                                ) {
+                                    tray.set_menu(Some(Box::new(menu)));
+                                }
+                                let _ = tray.set_tooltip(Some(format_tooltip(
+                                    next_state,
+                                    &strategies,
+                                    selected_strategy.as_deref(),
+                                )));
+                            }
+                            TrayCommand::Shutdown => break,
+                        }
+                    }
+                }
+
+                drop(tray);
+            })
+            .map_err(|e| format!("Не удалось запустить поток системного трея: {e}"))?;
+
+        init_rx
+            .recv()
+            .map_err(|_| "Поток системного трея завершился при инициализации.".to_string())??;
 
         Ok(Self {
-            tray: Mutex::new(Some(tray)),
-            last_state: Mutex::new(state),
+            tx,
+            #[cfg(windows)]
+            wake_event,
         })
     }
 
     pub fn refresh(
         &self,
         state: TrayVisualState,
-        strategies: &[StrategyItem],
-        selected_strategy: Option<&str>,
-        scores: &BTreeMap<String, StrategyAutotestScore>,
+        strategies: Vec<StrategyItem>,
+        selected_strategy: Option<String>,
+        scores: BTreeMap<String, StrategyAutotestScore>,
     ) {
-        let state_changed = {
-            if let Ok(mut prev) = self.last_state.lock() {
-                if *prev != state {
-                    *prev = state;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-
-        if let Ok(guard) = self.tray.lock() {
-            if let Some(ref tray) = *guard {
-                if state_changed {
-                    if let Ok(icon) = load_tray_icon(state) {
-                        let _ = tray.set_icon(Some(icon));
-                    }
-                }
-                if let Ok(menu) = build_tray_menu(state, strategies, selected_strategy, scores) {
-                    tray.set_menu(Some(Box::new(menu)));
-                }
-                let _ = tray.set_tooltip(Some(format_tooltip(
-                    state,
-                    strategies,
-                    selected_strategy,
-                )));
-            }
-        }
+        let _ = self.tx.send(TrayCommand::Refresh {
+            state,
+            strategies,
+            selected_strategy,
+            scores,
+        });
+        #[cfg(windows)]
+        self.wake_event.signal();
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.tray.lock() {
-            guard.take();
-        }
+        let _ = self.tx.send(TrayCommand::Shutdown);
+        #[cfg(windows)]
+        self.wake_event.signal();
+    }
+}
+
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

@@ -1,9 +1,9 @@
 use crate::admin;
 use crate::ui::theme::{
     action_button, glass_card_full, paint_folder_icon, paint_power_stage, paint_service_badge,
-    paint_warn_icon, pill_badge, state_accent, status_dot, BtnKind, ACCENT_ACTIVE_BRIGHT,
-    ACCENT_AMBER, ACCENT_ERROR, ACCENT_MINT, ACCENT_ROSE, ACCENT_SKY, ACCENT_WARN, CARD_BORDER,
-    INPUT_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    paint_star_icon, paint_warn_icon, pill_badge, state_accent, status_dot, BtnKind,
+    ACCENT_ACTIVE_BRIGHT, ACCENT_AMBER, ACCENT_ERROR, ACCENT_MINT, ACCENT_ROSE, ACCENT_SKY,
+    ACCENT_WARN, CARD_BORDER, INPUT_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::{ServiceUiState, ZapretApp};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -569,12 +569,11 @@ fn render_strategy_combo(ui: &mut Ui, app: &mut ZapretApp) {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.set_width((avail_w - 42.0).max(160.0));
-                                let display = if is_best {
-                                    format!("★ {}", item.display_name)
-                                } else {
-                                    item.display_name.clone()
-                                };
-                                ui.label(RichText::new(display).size(12.5).color(text_c));
+                                if is_best {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    paint_star_icon(ui, ACCENT_MINT);
+                                }
+                                ui.label(RichText::new(&item.display_name).size(12.5).color(text_c));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {

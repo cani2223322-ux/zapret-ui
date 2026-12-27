@@ -190,3 +190,55 @@ pub fn focus_own_window_by_title(window_title: &str) {
 
 #[cfg(not(windows))]
 pub fn focus_own_window_by_title(_window_title: &str) {}
+
+/// Отправляет WM_CLOSE окну НАШЕГО процесса с заданным заголовком (надёжный выход, даже если окно скрыто в трее).
+#[cfg(windows)]
+pub fn close_own_window_by_title(window_title: &str) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, PostMessageW,
+        WM_CLOSE,
+    };
+
+    struct SearchCtx<'a> {
+        pid: u32,
+        title: &'a str,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut SearchCtx<'_>);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid != ctx.pid {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
+        if copied > 0 && String::from_utf16_lossy(&buf[..copied as usize]) == ctx.title {
+            ctx.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    unsafe {
+        let mut ctx = SearchCtx {
+            pid: GetCurrentProcessId(),
+            title: window_title,
+            found: std::ptr::null_mut(),
+        };
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut SearchCtx<'_>) as LPARAM);
+        if !ctx.found.is_null() {
+            let _ = PostMessageW(ctx.found, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn close_own_window_by_title(_window_title: &str) {}

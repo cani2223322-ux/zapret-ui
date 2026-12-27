@@ -11,7 +11,6 @@ use crate::process::ProcessStatus;
 use crate::single_instance::SingleInstanceGuard;
 use crate::strategy::StrategyItem;
 use crate::tools::{AppUpdateCheck, DiagnosticItem};
-use crate::tray::TrayController;
 use crate::ui::theme::{
     install_fonts_and_style, nav_tab_button, paint_ambient_backdrop, paint_power_icon, pill_badge,
     titlebar_icon_button, TabIcon, TitleBtnIcon, ACCENT_ACTIVE_BRIGHT, ACCENT_ERROR, ACCENT_IDLE,
@@ -71,7 +70,6 @@ struct ToastState {
 pub struct ZapretApp {
     pub core: Arc<AppCore>,
     ui_rx: mpsc::Receiver<UiEvent>,
-    tray: Option<TrayController>,
     _instance_guard: SingleInstanceGuard,
 
     pub active_tab: ActiveTab,
@@ -97,6 +95,7 @@ pub struct ZapretApp {
     pub busy: bool,
     pub picking_dir: bool,
     pub checking_services: bool,
+    services_check_seq: u64,
     pub discord_state: ServiceUiState,
     pub youtube_state: ServiceUiState,
     pub autotest: AutotestUiState,
@@ -156,19 +155,16 @@ impl ZapretApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         core: Arc<AppCore>,
+        snap: InitialSnapshot,
         ui_rx: mpsc::Receiver<UiEvent>,
-        tray: Option<TrayController>,
         instance_guard: SingleInstanceGuard,
     ) -> Self {
         install_fonts_and_style(&cc.egui_ctx);
         core.bind_egui_ctx(cc.egui_ctx.clone());
 
-        let snap = core.initial_snapshot();
-
         let mut app = Self {
             core,
             ui_rx,
-            tray,
             _instance_guard: instance_guard,
             active_tab: ActiveTab::Home,
             app_version: snap.app_version,
@@ -192,6 +188,7 @@ impl ZapretApp {
             busy: false,
             picking_dir: false,
             checking_services: false,
+            services_check_seq: 0,
             discord_state: ServiceUiState::checking(),
             youtube_state: ServiceUiState::checking(),
             autotest: AutotestUiState::default(),
@@ -233,7 +230,6 @@ impl ZapretApp {
             startup_update_checked: false,
         };
 
-        app.trigger_refresh_services();
         app.core.spawn_load_filters();
 
         // Опциональный CLI-флаг `--tab=<home|filters|lists|tools|about>` для быстрой визуальной отладки
@@ -256,12 +252,14 @@ impl ZapretApp {
         }
 
         // Автовключение обхода при старте (если включено в настройках и есть права админа).
-        if !has_tab_arg
+        let will_auto_start = !has_tab_arg
             && app.auto_start_bypass
             && app.is_admin
-            && app.selected_strategy.is_some()
-        {
+            && app.selected_strategy.is_some();
+        if will_auto_start {
             app.toggle_power();
+        } else {
+            app.trigger_refresh_services();
         }
         app
     }
@@ -321,13 +319,18 @@ impl ZapretApp {
     }
 
     pub fn trigger_refresh_services(&mut self) {
-        if self.checking_services {
-            return;
-        }
+        self.services_check_seq = self.services_check_seq.wrapping_add(1);
         self.checking_services = true;
         self.discord_state = ServiceUiState::checking();
         self.youtube_state = ServiceUiState::checking();
-        self.core.spawn_check_services();
+        self.core.spawn_check_services(self.services_check_seq);
+    }
+
+    fn refresh_engine_log_if_open(&mut self) {
+        if self.engine_log_expanded {
+            self.engine_log_text = self.core.engine_logs_snapshot();
+            self.engine_log_last_refresh = Instant::now();
+        }
     }
 
     pub fn toggle_power(&mut self) {
@@ -441,11 +444,11 @@ impl ZapretApp {
                     refresh_services,
                 } => {
                     self.busy = false;
-                    self.process = status;
-                    if self.engine_log_expanded {
-                        self.engine_log_text = self.core.engine_logs_snapshot();
-                        self.engine_log_last_refresh = Instant::now();
+                    if status.state == "stopped" {
+                        self.autotest.last_message = None;
                     }
+                    self.process = status;
+                    self.refresh_engine_log_if_open();
                     if refresh_services {
                         self.trigger_refresh_services();
                     }
@@ -456,12 +459,10 @@ impl ZapretApp {
                     refresh_services,
                 } => {
                     self.busy = false;
+                    self.autotest.last_message = None;
                     self.selected_strategy = Some(file_name);
                     self.process = status;
-                    if self.engine_log_expanded {
-                        self.engine_log_text = self.core.engine_logs_snapshot();
-                        self.engine_log_last_refresh = Instant::now();
-                    }
+                    self.refresh_engine_log_if_open();
                     if refresh_services {
                         self.trigger_refresh_services();
                     }
@@ -486,6 +487,7 @@ impl ZapretApp {
                             self.process = snap.process;
                             self.filters = Some(snap.filters);
                             self.dir_error = None;
+                            self.autotest.last_message = None;
                             self.autotest_results.clear();
                             self.zapret_update_available = false;
                             self.zapret_update_status = None;
@@ -502,7 +504,10 @@ impl ZapretApp {
                         Err(err) => self.show_toast(err, true),
                     }
                 }
-                UiEvent::ServicesChecked(res) => {
+                UiEvent::ServicesChecked { seq, result: res } => {
+                    if seq != self.services_check_seq {
+                        continue;
+                    }
                     self.checking_services = false;
                     self.discord_state = ServiceUiState {
                         status: res.discord.status.clone(),
@@ -536,6 +541,9 @@ impl ZapretApp {
                     self.autotest.best_name = p.best_name;
                     self.autotest.best_latency_ms = p.best_latency_ms;
                 }
+                UiEvent::AutotestCancelling => {
+                    self.autotest.cancelling = true;
+                }
                 UiEvent::AutotestFinished(fin) => {
                     self.autotest.active = false;
                     self.autotest.cancelling = false;
@@ -549,8 +557,7 @@ impl ZapretApp {
                         self.autotest_results = fin.results;
                     }
                     self.autotest.last_message = Some(fin.message);
-                    // Исправление бага #3: здесь проверяем только доступность сервисов,
-                    // БЕЗ лишнего дёрганья check_app_update()!
+                    self.refresh_engine_log_if_open();
                     self.trigger_refresh_services();
                 }
                 UiEvent::FiltersLoaded(res) => match res {
@@ -563,6 +570,7 @@ impl ZapretApp {
                         Ok(out) => {
                             self.filters = Some(out.filters);
                             self.process = out.process;
+                            self.refresh_engine_log_if_open();
                             let msg = if out.restarted {
                                 format!("{} (обход перезапущен)", out.label)
                             } else {
@@ -594,6 +602,7 @@ impl ZapretApp {
                     self.list_busy = false;
                     if let Some(proc_st) = process {
                         self.process = proc_st;
+                        self.refresh_engine_log_if_open();
                     }
                     match result {
                         Ok(data) => {
@@ -625,6 +634,7 @@ impl ZapretApp {
                     self.list_busy = false;
                     if let Some(proc_st) = process {
                         self.process = proc_st;
+                        self.refresh_engine_log_if_open();
                     }
                     match result {
                         Ok(out) => {
@@ -664,6 +674,7 @@ impl ZapretApp {
                     self.list_busy = false;
                     if let Some(proc_st) = process {
                         self.process = proc_st;
+                        self.refresh_engine_log_if_open();
                     }
                     match result {
                         Ok(out) => {
@@ -736,14 +747,12 @@ impl ZapretApp {
                     refresh_services,
                 } => {
                     let is_err = status.state == "error";
+                    self.autotest.last_message = None;
                     self.process = status;
                     if let Some(s) = selected_strategy {
                         self.selected_strategy = Some(s);
                     }
-                    if self.engine_log_expanded {
-                        self.engine_log_text = self.core.engine_logs_snapshot();
-                        self.engine_log_last_refresh = Instant::now();
-                    }
+                    self.refresh_engine_log_if_open();
                     self.show_toast(message, is_err);
                     if refresh_services {
                         self.trigger_refresh_services();
@@ -785,6 +794,7 @@ impl ZapretApp {
                     if let Some(f) = filters {
                         self.filters = Some(f);
                     }
+                    self.refresh_engine_log_if_open();
                     match result {
                         Ok(r) => {
                             self.zapret_update_available = false;
@@ -807,6 +817,7 @@ impl ZapretApp {
                     self.updating_ipset = false;
                     if let Some(proc_st) = process {
                         self.process = proc_st;
+                        self.refresh_engine_log_if_open();
                     }
                     if let Some(f) = filters {
                         self.filters = Some(f);
@@ -899,28 +910,10 @@ impl ZapretApp {
                         Err(err) => self.show_toast(err, true),
                     }
                 }
-                UiEvent::SyncTray {
-                    visual_state,
-                    strategies,
-                    selected_strategy,
-                    autotest_results,
-                } => {
-                    if let Some(ref tray) = self.tray {
-                        tray.refresh(
-                            visual_state,
-                            &strategies,
-                            selected_strategy.as_deref(),
-                            &autotest_results,
-                        );
-                    }
-                }
                 UiEvent::RequestShowWindow => {
                     self.core.wake_window_show();
                 }
                 UiEvent::RequestExit => {
-                    if let Some(ref tray) = self.tray {
-                        tray.shutdown();
-                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -945,14 +938,16 @@ impl ZapretApp {
             .map(|u| u.update_available)
             .unwrap_or(false);
         let right_reserve = if has_update_pill { 185.0 } else { 112.0 };
+        let drag_right_limit = rect.right() - right_reserve;
         // На не-главных вкладках в шапке есть кликабельная статус-пилюля после бейджа движка —
-        // ограничиваем область перетаскивания слева от неё, чтобы клики не терялись.
-        let drag_right = if self.active_tab != ActiveTab::Home {
-            (rect.left() + 190.0).min(rect.right() - right_reserve)
+        // используем две неперекрывающиеся зоны перетаскивания (слева и справа от пилюли).
+        let left_drag_right = if self.active_tab != ActiveTab::Home {
+            (rect.left() + 164.0).min(drag_right_limit)
         } else {
-            rect.right() - right_reserve
+            drag_right_limit
         };
-        let drag_rect = egui::Rect::from_min_max(rect.min, egui::Pos2::new(drag_right, rect.bottom()));
+        let drag_rect =
+            egui::Rect::from_min_max(rect.min, egui::Pos2::new(left_drag_right, rect.bottom()));
         let drag_resp = ui.interact(
             drag_rect,
             ui.scope_id().with("titlebar_drag"),
@@ -961,6 +956,7 @@ impl ZapretApp {
         if drag_resp.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+        let mut pill_right_edge: Option<f32> = None;
 
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 0.0))),
@@ -1111,6 +1107,7 @@ impl ZapretApp {
                                 _ => self.toggle_power(),
                             }
                         }
+                        pill_right_edge = Some(p_rect.right());
                     }
 
                     // Правая группа кнопок заголовка
@@ -1172,6 +1169,23 @@ impl ZapretApp {
                 });
             },
         );
+        if let Some(pill_r) = pill_right_edge {
+            let right_drag_left = pill_r + 4.0;
+            if drag_right_limit - right_drag_left > 8.0 {
+                let right_drag_rect = egui::Rect::from_min_max(
+                    egui::Pos2::new(right_drag_left, rect.top()),
+                    egui::Pos2::new(drag_right_limit, rect.bottom()),
+                );
+                let right_drag_resp = ui.interact(
+                    right_drag_rect,
+                    ui.scope_id().with("titlebar_drag_right"),
+                    Sense::click_and_drag(),
+                );
+                if right_drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
+        }
         ui.advance_cursor_after_rect(rect);
     }
 
@@ -1343,9 +1357,6 @@ impl eframe::App for ZapretApp {
 
     fn on_exit(&mut self) {
         self.core.shutdown_on_exit();
-        if let Some(ref tray) = self.tray {
-            tray.shutdown();
-        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

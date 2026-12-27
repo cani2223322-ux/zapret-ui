@@ -305,7 +305,7 @@ pub fn run_diagnostics(
             "ProxyEnable",
         ],
     )
-    .map(|s| s.contains("0x1"))
+    .map(|s| s.split_whitespace().any(|tok| tok.eq_ignore_ascii_case("0x1")))
     .unwrap_or(false);
     items.push(if !proxy_enabled {
         DiagnosticItem {
@@ -1088,7 +1088,17 @@ pub fn apply_diagnostic_fix(action: &str, is_admin: bool) -> Result<ActionResult
                     Err(e) => last_err = e,
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let any_running = stopped.iter().any(|svc| {
+                    run_silent("sc", &["query", svc])
+                        .map(|s| s.to_uppercase().contains("RUNNING"))
+                        .unwrap_or(false)
+                });
+                if !any_running {
+                    break;
+                }
+            }
             if stopped.is_empty() {
                 if last_err.is_empty() {
                     Err("Не удалось остановить конфликтующие службы.".to_string())
@@ -1131,7 +1141,13 @@ pub fn open_windows_proxy_settings() -> Result<(), String> {
             )
         };
         if (res as isize) <= 32 {
-            return Err("Не удалось открыть настройки прокси Windows.".to_string());
+            // Fallback для урезанных сборок Windows (LTSC), где URI ms-settings может отсутствовать.
+            let fallback = Command::new("rundll32.exe")
+                .args(["shell32.dll,Control_RunDLL", "inetcpl.cpl,,4"])
+                .spawn();
+            if fallback.is_err() {
+                return Err("Не удалось открыть настройки прокси Windows.".to_string());
+            }
         }
         return Ok(());
     }

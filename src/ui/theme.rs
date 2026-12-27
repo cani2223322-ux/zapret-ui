@@ -658,6 +658,21 @@ pub fn paint_warn_icon(ui: &mut Ui, color: Color32) {
     p.circle_filled(Pos2::new(c.x, c.y + 4.1), 0.9, color);
 }
 
+/// Маленькая векторная 5-конечная звёздочка (замена символа `U+2605`, отсутствующего в Segoe UI).
+pub fn paint_star_icon(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+    let c = rect.center();
+    let r_out = 5.2_f32;
+    let r_in = 2.2_f32;
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let a = (i as f32) * (PI / 5.0) - PI * 0.5;
+        let r = if i % 2 == 0 { r_out } else { r_in };
+        pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+    }
+    ui.painter().add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
 /// Маленькая векторная иконка папки вместо Unicode-эмодзи.
 pub fn paint_folder_icon(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());

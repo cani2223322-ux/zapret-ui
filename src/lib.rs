@@ -60,6 +60,7 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
     let core_for_run = Arc::clone(&core);
     let mut ui_rx_opt = Some(ui_rx);
     let mut guard_opt = Some(instance_guard);
+    let mut initial_opt = Some(initial);
 
     eframe::run_native(
         "Zapret UI",
@@ -73,8 +74,9 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
                 core_wake.wake_window_show();
             }));
 
-            // Создаём системный трей в UI-потоке (где уже активен Win32 message loop winit).
-            let snap = core_for_run.initial_snapshot();
+            let snap = initial_opt
+                .take()
+                .expect("InitialSnapshot must be moved once");
             let visual_state = TrayVisualState::from_status(
                 &snap.process.state,
                 core_for_run.autotest.running.load(Ordering::SeqCst),
@@ -83,7 +85,9 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
             let minimized_for_handler = Arc::clone(&core_for_run.window_minimized);
             let core_for_tray = Arc::clone(&core_for_run);
 
-            let tray = TrayController::new(
+            // Создаём системный трей в выделенном потоке с собственным Win32 message loop —
+            // он работает и обновляется мгновенно, даже когда окно eframe скрыто в трее.
+            if let Ok(tray) = TrayController::new(
                 visual_state,
                 &snap.strategies,
                 snap.selected_strategy.as_deref(),
@@ -117,8 +121,9 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
                         core_for_tray.request_graceful_exit();
                     }
                 }),
-            )
-            .ok();
+            ) {
+                core_for_run.bind_tray(tray);
+            }
 
             let rx = ui_rx_opt
                 .take()
@@ -126,8 +131,8 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
             Ok(Box::new(ZapretApp::new(
                 cc,
                 Arc::clone(&core_for_run),
+                snap,
                 rx,
-                tray,
                 guard,
             )))
         }),

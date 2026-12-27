@@ -90,8 +90,10 @@ pub fn spawn_autotest(
     on_progress: Arc<dyn Fn(AutotestProgress) + Send + Sync + 'static>,
     on_finished: Arc<dyn Fn(AutotestFinished) + Send + Sync + 'static>,
     on_winner_exit: Option<ProcessExitCallback>,
+    op_guard: tokio::sync::OwnedMutexGuard<()>,
 ) {
     rt.spawn(async move {
+        let _op_guard = op_guard;
         let total = strategies.len();
         let mut best: Option<CandidateScore> = None;
         let mut results: BTreeMap<String, StrategyAutotestScore> = BTreeMap::new();
