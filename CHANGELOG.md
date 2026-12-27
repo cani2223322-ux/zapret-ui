@@ -1,6 +1,8 @@
 # Changelog — Zapret UI
 
 ## Не выпущено
+
+## 0.6.0 — 2026-12-27
 - **Автозапуск без UAC и настройки приложения**:
   - Добавлен модуль `autostart.rs` — регистрация задачи в Планировщике задач Windows (`ZapretUI_AutoStart`, `RunLevel=HighestAvailable`, аргумент `--autostart`, без ограничений на питание от батареи). В деинсталлятор NSIS добавлено удаление этой задачи.
   - В `AppConfig` добавлены поля `auto_start_bypass`, `start_minimized` и `last_autotest_results` (100% обратная совместимость со старым `config.json`).

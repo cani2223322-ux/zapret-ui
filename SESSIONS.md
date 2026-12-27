@@ -93,3 +93,12 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**26/26**), `dumpbin /DEPENDENTS` (только системные DLL Windows, 0 `WebView2`/`msedge`/`VCRUNTIME140.dll`), сборка NSIS `Zapret UI_0.5.0_x64-setup.exe` (**5.9 MiB**).
 - Осталось / next steps:
   - Визуально проверить обновлённые экраны после закрытия запущенного `zapret-ui.exe` (PID `11256`); по команде пользователя — выпустить релиз `v0.6.0`.
+
+## 2026-12-27 (выпуск) — Релиз Zapret UI v0.6.0
+- Сделано:
+  - Поднята версия до `0.6.0` в `Cargo.toml`, `Cargo.lock`, `installer/zapret-ui.nsi` и `build.rs`; оформлен раздел `0.6.0 — 2026-12-27` в `CHANGELOG.md`.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**26/26**), `dumpbin /DEPENDENTS` (только системные DLL Windows, 0 `WebView2`/`msedge`/`VCRUNTIME140.dll`).
+  - Собран NSIS-установщик `Zapret UI_0.6.0_x64-setup.exe` (**5.9 MiB**, SHA-256 `debf823b03b30bd6f851d59c8b89efdf4c924040fd722aeff0b3d66e4971bd45`), подписан локальным ключом Ed25519; обе подписи (`.exe.sig` и `SHA256SUMS.txt.sig`) проверены встроенным публичным ключом (`VERIFIED OK`).
+  - Создан тег `v0.6.0`, отправлены ветка и тег в `origin`, опубликован GitHub Release `v0.6.0` с 4 подписанными ассетами.
+- Осталось / next steps:
+  - При желании проверить автообновление с установленной `v0.5.0` до `v0.6.0` и визуально осмотреть новые вкладки «Списки» и «Сервис».
