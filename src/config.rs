@@ -26,6 +26,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub start_minimized: bool,
     #[serde(default)]
+    pub auto_recover_bypass: bool,
+    #[serde(default)]
     pub last_autotest_results: BTreeMap<String, StrategyAutotestScore>,
 }
 
@@ -37,6 +39,7 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             auto_start_bypass: false,
             start_minimized: false,
+            auto_recover_bypass: false,
             last_autotest_results: BTreeMap::new(),
         }
     }
@@ -180,6 +183,7 @@ mod tests {
             minimize_to_tray: true,
             auto_start_bypass: true,
             start_minimized: true,
+            auto_recover_bypass: true,
             last_autotest_results: results,
         };
 
@@ -203,6 +207,7 @@ mod tests {
         assert!(!parsed.minimize_to_tray);
         assert!(!parsed.auto_start_bypass);
         assert!(!parsed.start_minimized);
+        assert!(!parsed.auto_recover_bypass);
         assert!(parsed.last_autotest_results.is_empty());
     }
 

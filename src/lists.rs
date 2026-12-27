@@ -1,7 +1,57 @@
 use crate::bundled::ensure_default_user_lists;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy)]
+pub struct DomainPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub domains: &'static [&'static str],
+}
+
+pub const DOMAIN_PRESETS: &[DomainPreset] = &[
+    DomainPreset {
+        id: "chatgpt",
+        label: "ChatGPT",
+        domains: &[
+            "openai.com",
+            "chatgpt.com",
+            "auth.openai.com",
+            "oaistatic.com",
+            "oaiusercontent.com",
+        ],
+    },
+    DomainPreset {
+        id: "twitch",
+        label: "Twitch",
+        domains: &["twitch.tv", "jtvnw.net", "ttvnw.net"],
+    },
+    DomainPreset {
+        id: "soundcloud",
+        label: "SoundCloud",
+        domains: &["soundcloud.com", "sndcdn.com"],
+    },
+    DomainPreset {
+        id: "instagram",
+        label: "Instagram",
+        domains: &["instagram.com", "cdninstagram.com", "fbcdn.net"],
+    },
+    DomainPreset {
+        id: "spotify",
+        label: "Spotify",
+        domains: &["spotify.com", "scdn.co", "spoti.fi"],
+    },
+];
+
+#[derive(Debug, Clone)]
+pub struct BatchAddListOutcome {
+    pub data: UserListData,
+    pub preset_label: String,
+    pub added_count: usize,
+    pub skipped_count: usize,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UserListData {
@@ -138,6 +188,55 @@ pub fn add_user_list_entry(
     })
 }
 
+pub fn add_user_list_entries_batch(
+    zapret_dir: &Path,
+    kind: &str,
+    preset_label: &str,
+    entries: &[&str],
+) -> Result<BatchAddListOutcome, String> {
+    let current = read_user_list(zapret_dir, kind)?;
+    let mut existing: HashSet<String> = current
+        .content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.to_lowercase())
+        .collect();
+
+    let mut updated = current.content.clone();
+    let mut added_count = 0usize;
+    let mut skipped_count = 0usize;
+
+    for raw in entries {
+        let clean = normalize_entry(kind, raw)?;
+        let key = clean.to_lowercase();
+        if existing.contains(&key) {
+            skipped_count += 1;
+            continue;
+        }
+        if !updated.ends_with('\n') && !updated.is_empty() {
+            updated.push('\n');
+        }
+        updated.push_str(&clean);
+        updated.push('\n');
+        existing.insert(key);
+        added_count += 1;
+    }
+
+    let data = if added_count > 0 {
+        save_user_list(zapret_dir, kind, &updated)?
+    } else {
+        current
+    };
+
+    Ok(BatchAddListOutcome {
+        data,
+        preset_label: preset_label.to_string(),
+        added_count,
+        skipped_count,
+    })
+}
+
 fn normalize_entry(kind: &str, raw: &str) -> Result<String, String> {
     let mut s = raw.trim().to_string();
     if s.is_empty() {
@@ -219,6 +318,43 @@ mod tests {
         assert_eq!(format_entries_count(5), "5 записей");
         assert_eq!(format_entries_count(11), "11 записей");
         assert_eq!(format_entries_count(21), "21 запись");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_adds_presets_without_duplicates() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("zapret_batch_lists_{nanos}_{}", std::process::id()));
+        fs::create_dir_all(dir.join("lists")).unwrap();
+
+        let chatgpt = DOMAIN_PRESETS.iter().find(|p| p.id == "chatgpt").unwrap();
+        let first =
+            add_user_list_entries_batch(&dir, "general", chatgpt.label, chatgpt.domains).unwrap();
+        assert_eq!(first.added_count, 5);
+        assert_eq!(first.skipped_count, 0);
+        assert!(first.data.content.contains("chatgpt.com"));
+        assert!(first.data.content.contains("oaiusercontent.com"));
+
+        let second =
+            add_user_list_entries_batch(&dir, "general", chatgpt.label, chatgpt.domains).unwrap();
+        assert_eq!(second.added_count, 0);
+        assert_eq!(second.skipped_count, 5);
+
+        let mixed = add_user_list_entries_batch(
+            &dir,
+            "general",
+            "Mixed",
+            &["chatgpt.com", "twitch.tv", "jtvnw.net"],
+        )
+        .unwrap();
+        assert_eq!(mixed.added_count, 2);
+        assert_eq!(mixed.skipped_count, 1);
+        assert!(mixed.data.content.contains("twitch.tv"));
 
         let _ = fs::remove_dir_all(&dir);
     }

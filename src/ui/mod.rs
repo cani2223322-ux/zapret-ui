@@ -5,6 +5,8 @@ pub mod theme;
 use crate::backend::{AppCore, InitialSnapshot, UiEvent};
 use crate::config::StrategyAutotestScore;
 use crate::filters::FiltersState;
+use crate::lists::format_entries_count;
+use crate::probe::CustomSiteCheck;
 use crate::process::ProcessStatus;
 use crate::single_instance::SingleInstanceGuard;
 use crate::strategy::StrategyItem;
@@ -83,6 +85,7 @@ pub struct ZapretApp {
     pub minimize_to_tray: bool,
     pub auto_start_bypass: bool,
     pub start_minimized: bool,
+    pub auto_recover_bypass: bool,
     pub autostart_with_windows: bool,
     pub autostart_busy: bool,
     pub autotest_results: BTreeMap<String, StrategyAutotestScore>,
@@ -111,6 +114,8 @@ pub struct ZapretApp {
     pub list_loaded_once: bool,
     pub list_busy: bool,
     pub quick_add_input: String,
+    pub checking_custom_site: bool,
+    pub custom_site_result: Option<CustomSiteCheck>,
     pub pending_list_switch: Option<String>,
     pending_list_after_save: Option<String>,
 
@@ -129,6 +134,11 @@ pub struct ZapretApp {
     pub diag_items: Vec<DiagnosticItem>,
     pub last_diag_report: String,
     pub running_diag: bool,
+    pub fixing_diag_id: Option<String>,
+
+    pub engine_log_expanded: bool,
+    pub engine_log_text: String,
+    pub engine_log_last_refresh: Instant,
 
     pub confirm_clear_discord_until: Option<f64>,
     pub clearing_discord: bool,
@@ -171,6 +181,7 @@ impl ZapretApp {
             minimize_to_tray: snap.minimize_to_tray,
             auto_start_bypass: snap.auto_start_bypass,
             start_minimized: snap.start_minimized,
+            auto_recover_bypass: snap.auto_recover_bypass,
             autostart_with_windows: snap.autostart_with_windows,
             autostart_busy: false,
             autotest_results: snap.autotest_results,
@@ -194,6 +205,8 @@ impl ZapretApp {
             list_loaded_once: false,
             list_busy: false,
             quick_add_input: String::new(),
+            checking_custom_site: false,
+            custom_site_result: None,
             pending_list_switch: None,
             pending_list_after_save: None,
             app_update_info: None,
@@ -208,6 +221,10 @@ impl ZapretApp {
             diag_items: Vec::new(),
             last_diag_report: String::new(),
             running_diag: false,
+            fixing_diag_id: None,
+            engine_log_expanded: false,
+            engine_log_text: String::new(),
+            engine_log_last_refresh: Instant::now(),
             confirm_clear_discord_until: None,
             clearing_discord: false,
             show_about: false,
@@ -407,6 +424,7 @@ impl ZapretApp {
         self.minimize_to_tray = snap.minimize_to_tray;
         self.auto_start_bypass = snap.auto_start_bypass;
         self.start_minimized = snap.start_minimized;
+        self.auto_recover_bypass = snap.auto_recover_bypass;
         self.autostart_with_windows = snap.autostart_with_windows;
         self.autotest_results = snap.autotest_results;
         self.strategies = snap.strategies;
@@ -424,6 +442,10 @@ impl ZapretApp {
                 } => {
                     self.busy = false;
                     self.process = status;
+                    if self.engine_log_expanded {
+                        self.engine_log_text = self.core.engine_logs_snapshot();
+                        self.engine_log_last_refresh = Instant::now();
+                    }
                     if refresh_services {
                         self.trigger_refresh_services();
                     }
@@ -436,6 +458,10 @@ impl ZapretApp {
                     self.busy = false;
                     self.selected_strategy = Some(file_name);
                     self.process = status;
+                    if self.engine_log_expanded {
+                        self.engine_log_text = self.core.engine_logs_snapshot();
+                        self.engine_log_last_refresh = Instant::now();
+                    }
                     if refresh_services {
                         self.trigger_refresh_services();
                     }
@@ -630,6 +656,56 @@ impl ZapretApp {
                         Err(err) => self.show_toast(err, true),
                     }
                 }
+                UiEvent::UserListBatchAdded {
+                    result,
+                    process,
+                    restarted,
+                } => {
+                    self.list_busy = false;
+                    if let Some(proc_st) = process {
+                        self.process = proc_st;
+                    }
+                    match result {
+                        Ok(out) => {
+                            self.list_file_name = out.data.file_name;
+                            self.list_editor_text = out.data.content.clone();
+                            self.list_saved_text = out.data.content;
+                            self.list_loaded_once = true;
+                            if out.added_count == 0 {
+                                self.show_toast(
+                                    format!("Все домены «{}» уже есть в списке", out.preset_label),
+                                    false,
+                                );
+                            } else if restarted {
+                                self.show_toast(
+                                    format!(
+                                        "{}: добавлено {} (обход перезапущен)",
+                                        out.preset_label,
+                                        format_entries_count(out.added_count)
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                self.show_toast(
+                                    format!(
+                                        "{}: добавлено {}",
+                                        out.preset_label,
+                                        format_entries_count(out.added_count)
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::CustomSiteChecked(res) => {
+                    self.checking_custom_site = false;
+                    match res {
+                        Ok(check) => self.custom_site_result = Some(check),
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
                 UiEvent::DiagnosticsReady(res) => {
                     self.running_diag = false;
                     match res {
@@ -638,6 +714,39 @@ impl ZapretApp {
                             self.last_diag_report = rep.text_report;
                         }
                         Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::DiagnosticFixApplied(res) => {
+                    self.fixing_diag_id = None;
+                    match res {
+                        Ok(r) => {
+                            self.show_toast(r.message, false);
+                            if !self.running_diag {
+                                self.running_diag = true;
+                                self.core.spawn_run_diagnostics();
+                            }
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::AutoRecoveryNotice {
+                    message,
+                    status,
+                    selected_strategy,
+                    refresh_services,
+                } => {
+                    let is_err = status.state == "error";
+                    self.process = status;
+                    if let Some(s) = selected_strategy {
+                        self.selected_strategy = Some(s);
+                    }
+                    if self.engine_log_expanded {
+                        self.engine_log_text = self.core.engine_logs_snapshot();
+                        self.engine_log_last_refresh = Instant::now();
+                    }
+                    self.show_toast(message, is_err);
+                    if refresh_services {
+                        self.trigger_refresh_services();
                     }
                 }
                 UiEvent::DiscordCacheCleared(res) => {

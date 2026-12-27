@@ -115,6 +115,9 @@ pub struct ProcessManager {
     generation: u64,
     running: Option<RunningHandle>,
     status: ProcessStatus,
+    last_stdout: PipeTailBuf,
+    last_stderr: PipeTailBuf,
+    last_launch_label: Option<String>,
 }
 
 impl Default for ProcessManager {
@@ -123,6 +126,9 @@ impl Default for ProcessManager {
             generation: 0,
             running: None,
             status: ProcessStatus::default(),
+            last_stdout: Arc::new(Mutex::new(Vec::new())),
+            last_stderr: Arc::new(Mutex::new(Vec::new())),
+            last_launch_label: None,
         }
     }
 }
@@ -130,6 +136,54 @@ impl Default for ProcessManager {
 impl ProcessManager {
     pub fn status(&self) -> ProcessStatus {
         self.status.clone()
+    }
+
+    pub fn recent_logs(&self) -> String {
+        let out_bytes = self
+            .last_stdout
+            .lock()
+            .map(|b| b.clone())
+            .unwrap_or_default();
+        let err_bytes = self
+            .last_stderr
+            .lock()
+            .map(|b| b.clone())
+            .unwrap_or_default();
+
+        let out_text = crate::tools::decode_console_output(&out_bytes);
+        let err_text = crate::tools::decode_console_output(&err_bytes);
+        let out_trim = out_text.trim();
+        let err_trim = err_text.trim();
+
+        if out_trim.is_empty() && err_trim.is_empty() {
+            return String::new();
+        }
+
+        let mut result = String::new();
+        if let Some(ref label) = self.last_launch_label {
+            result.push('[');
+            result.push_str(label);
+            result.push_str("]\n");
+        }
+        if !out_trim.is_empty() {
+            result.push_str(out_trim);
+        }
+        if !err_trim.is_empty() {
+            if !out_trim.is_empty() {
+                result.push_str("\n--- stderr ---\n");
+            }
+            result.push_str(err_trim);
+        }
+        result
+    }
+
+    pub fn clear_logs(&mut self) {
+        if let Ok(mut b) = self.last_stdout.lock() {
+            b.clear();
+        }
+        if let Ok(mut b) = self.last_stderr.lock() {
+            b.clear();
+        }
     }
 
     pub fn stop(&mut self) -> ProcessStatus {
@@ -248,6 +302,12 @@ pub fn start_process(
     }
     if let Some(stderr) = child.stderr.take() {
         let _ = spawn_pipe_drain(stderr, Arc::clone(&stderr_buf));
+    }
+    {
+        let mut guard = manager.lock().unwrap();
+        guard.last_stdout = Arc::clone(&stdout_buf);
+        guard.last_stderr = Arc::clone(&stderr_buf);
+        guard.last_launch_label = Some(format!("{} • {}", parsed.engine, strategy_name));
     }
 
     #[cfg(windows)]
@@ -469,5 +529,29 @@ mod tests {
             tail.contains("_1200"),
             "Expected tail of output to contain _1200"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recent_logs_captures_output_and_survives_exit() {
+        let manager = Arc::new(Mutex::new(ProcessManager::default()));
+        let parsed = ParsedCommand {
+            executable: std::path::PathBuf::from("cmd.exe"),
+            args: vec![
+                "/C".to_string(),
+                "echo zapret_stdout_line & echo zapret_stderr_line 1>&2".to_string(),
+            ],
+            working_dir: std::env::temp_dir(),
+            engine: "winws2".to_string(),
+        };
+
+        let _status = start_process(&manager, None, "test.bat".to_string(), parsed);
+        let logs = manager.lock().unwrap().recent_logs();
+        assert!(logs.contains("[winws2 • test.bat]"), "logs: {logs}");
+        assert!(logs.contains("zapret_stdout_line"), "logs: {logs}");
+        assert!(logs.contains("zapret_stderr_line"), "logs: {logs}");
+
+        manager.lock().unwrap().clear_logs();
+        assert!(manager.lock().unwrap().recent_logs().is_empty());
     }
 }

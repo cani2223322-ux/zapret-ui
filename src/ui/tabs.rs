@@ -1,12 +1,14 @@
-use crate::lists::{count_entries, format_entries_count};
+use crate::lists::{count_entries, format_entries_count, DOMAIN_PRESETS};
 use crate::tools::open_github_url;
 use crate::ui::theme::{
     action_button, glass_card_full, pill_badge, segmented_control, status_dot, toggle_switch,
-    BtnKind, ACCENT_ACTIVE_BRIGHT, ACCENT_AMBER, ACCENT_ERROR, ACCENT_MINT, ACCENT_SKY,
-    ACCENT_WARN, CARD_BORDER, INPUT_BG, MODAL_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    BtnKind, ACCENT_ACTIVE_BRIGHT, ACCENT_AMBER, ACCENT_ERROR, ACCENT_MINT, ACCENT_ROSE,
+    ACCENT_SKY, ACCENT_WARN, CARD_BORDER, INPUT_BG, MODAL_BG, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::ui::{ActiveTab, ZapretApp};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // Вкладка 2: Фильтры и режимы
@@ -330,16 +332,19 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
 
     ui.add_space(8.0);
 
-    let hint = if app.current_list_kind == "ipset_exclude" {
+    let is_ipset = app.current_list_kind == "ipset_exclude";
+    let hint = if is_ipset {
         "Добавить IP/подсеть, напр. 1.1.1.1/32"
     } else {
-        "Добавить домен, напр. chatgpt.com"
+        "Домен, напр. chatgpt.com"
     };
 
     let mut trigger_quick_add = false;
+    let mut trigger_check_site = false;
     ui.horizontal(|ui| {
-        let btn_w = 88.0;
-        let input_w = (ui.available_width() - btn_w - 8.0).max(120.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let btn_reserve = if is_ipset { 88.0 } else { 176.0 };
+        let input_w = (ui.available_width() - btn_reserve).max(110.0);
         let te = ui.add_enabled(
             controls_enabled,
             egui::TextEdit::singleline(&mut app.quick_add_input)
@@ -350,10 +355,36 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
         if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             trigger_quick_add = true;
         }
+        if !is_ipset {
+            let check_lbl = if app.checking_custom_site {
+                "..."
+            } else {
+                "Проверить"
+            };
+            if action_button(
+                ui,
+                check_lbl,
+                BtnKind::Normal,
+                !app.checking_custom_site && !app.quick_add_input.trim().is_empty(),
+            )
+            .on_hover_text("Проверить доступность сайта с текущим обходом")
+            .clicked()
+            {
+                trigger_check_site = true;
+            }
+        }
         if action_button(ui, "Добавить", BtnKind::Accent, controls_enabled).clicked() {
             trigger_quick_add = true;
         }
     });
+
+    if trigger_check_site {
+        let raw = app.quick_add_input.trim().to_string();
+        if !raw.is_empty() {
+            app.checking_custom_site = true;
+            app.core.spawn_check_custom_site(raw);
+        }
+    }
 
     if trigger_quick_add {
         let entry = app.quick_add_input.trim().to_string();
@@ -367,6 +398,175 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
                 app.list_busy = true;
                 app.core
                     .spawn_add_user_list_entry(app.current_list_kind.clone(), entry);
+            }
+        }
+    }
+
+    // Результат проверки произвольного сайта
+    if !is_ipset {
+        if let Some(res) = app.custom_site_result.clone() {
+            ui.add_space(6.0);
+            let is_online = res.status == "online";
+            let (dot_c, border_c, status_text, text_c) = if is_online {
+                let ms_part = res
+                    .latency_ms
+                    .map(|ms| format!("Онлайн • {ms} мс"))
+                    .unwrap_or_else(|| "Онлайн".to_string());
+                (
+                    ACCENT_ACTIVE_BRIGHT,
+                    Color32::from_rgba_unmultiplied(16, 185, 129, 95),
+                    ms_part,
+                    ACCENT_MINT,
+                )
+            } else {
+                (
+                    ACCENT_ERROR,
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 95),
+                    res.error.clone().unwrap_or_else(|| "Недоступен".to_string()),
+                    ACCENT_ROSE,
+                )
+            };
+
+            let already_in_list = list_contains_domain(&app.list_editor_text, &res.domain);
+            let full_w = ui.available_width();
+            let mut add_checked_domain: Option<String> = None;
+            let mut clear_checked_domain = false;
+
+            Frame::new()
+                .fill(INPUT_BG)
+                .stroke(Stroke::new(1.0, border_c))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::symmetric(9, 6))
+                .show(ui, |ui| {
+                    ui.set_width((full_w - 18.0).max(120.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        status_dot(ui, dot_c, 7.0);
+                        ui.label(
+                            RichText::new(&res.domain)
+                                .monospace()
+                                .size(11.2)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(RichText::new(&status_text).size(11.0).color(text_c));
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(13.0).color(TEXT_SECONDARY),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Скрыть результат")
+                                .clicked()
+                            {
+                                clear_checked_domain = true;
+                            }
+
+                            if !already_in_list {
+                                if compact_button(ui, "В список", BtnKind::Accent, controls_enabled)
+                                    .clicked()
+                                {
+                                    add_checked_domain = Some(res.domain.clone());
+                                }
+                            } else {
+                                pill_badge(
+                                    ui,
+                                    "В списке",
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 28),
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 80),
+                                    ACCENT_MINT,
+                                );
+                            }
+                        });
+                    });
+                });
+
+            if clear_checked_domain {
+                app.custom_site_result = None;
+            } else if let Some(domain) = add_checked_domain {
+                if app.is_list_dirty() {
+                    app.show_toast(
+                        "Сначала сохраните или отмените ручные правки в редакторе ниже",
+                        true,
+                    );
+                } else {
+                    app.list_busy = true;
+                    app.core
+                        .spawn_add_user_list_entry(app.current_list_kind.clone(), domain);
+                }
+            }
+        }
+    }
+
+    // Быстрые пресеты доменов для пользовательского списка general
+    if app.current_list_kind == "general" {
+        ui.add_space(6.0);
+        let mut clicked_preset: Option<(&'static str, Vec<String>)> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            ui.label(RichText::new("Пресеты:").size(11.0).color(TEXT_MUTED));
+            for preset in DOMAIN_PRESETS {
+                let all_present = preset
+                    .domains
+                    .iter()
+                    .all(|d| list_contains_domain(&app.list_editor_text, d));
+                let (fill, stroke, text_c, text) = if all_present {
+                    (
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 24),
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 82),
+                        ACCENT_MINT,
+                        preset.label.to_string(),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(24, 31, 45),
+                        Color32::from_rgb(52, 63, 82),
+                        TEXT_SECONDARY,
+                        format!("+ {}", preset.label),
+                    )
+                };
+                let chip = egui::Button::new(
+                    RichText::new(text)
+                        .size(10.8)
+                        .color(if controls_enabled { text_c } else { TEXT_MUTED }),
+                )
+                .fill(fill)
+                .stroke(Stroke::new(1.0, stroke))
+                .corner_radius(CornerRadius::same(99))
+                .min_size(Vec2::new(0.0, 22.0));
+
+                let tip = if all_present {
+                    format!("Все домены уже в списке:\n{}", preset.domains.join("\n"))
+                } else {
+                    format!("Добавить домены:\n{}", preset.domains.join("\n"))
+                };
+
+                if ui
+                    .add_enabled(controls_enabled, chip)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    clicked_preset = Some((
+                        preset.label,
+                        preset.domains.iter().map(|s| (*s).to_string()).collect(),
+                    ));
+                }
+            }
+        });
+
+        if let Some((label, domains)) = clicked_preset {
+            if app.is_list_dirty() {
+                app.show_toast(
+                    "Сначала сохраните или отмените ручные правки в редакторе ниже",
+                    true,
+                );
+            } else {
+                app.list_busy = true;
+                app.core
+                    .spawn_add_user_list_preset("general".to_string(), label.to_string(), domains);
             }
         }
     }
@@ -584,6 +784,42 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                         "Закрытие сворачивает в трей"
                                     } else {
                                         "Закрытие завершает приложение"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(err) => app.show_toast(err, true),
+                        }
+                    }
+                }
+
+                row_divider(ui);
+
+                // 5) Автовосстановление обхода
+                {
+                    let mut val = app.auto_recover_bypass;
+                    let enabled = app.is_admin;
+                    let tip = if !app.is_admin {
+                        Some("Требуются права администратора")
+                    } else {
+                        None
+                    };
+                    if setting_toggle_row(
+                        ui,
+                        "Автовосстановление обхода",
+                        "Перезапускать обход после сна ПК или обрыва связи",
+                        &mut val,
+                        enabled,
+                        tip,
+                    ) {
+                        match app.core.set_auto_recover_bypass(val) {
+                            Ok(saved) => {
+                                app.auto_recover_bypass = saved;
+                                app.show_toast(
+                                    if saved {
+                                        "Автовосстановление обхода включено"
+                                    } else {
+                                        "Автовосстановление обхода отключено"
                                     },
                                     false,
                                 );
@@ -850,6 +1086,7 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                     );
                 } else {
                     let row_w = ui.available_width();
+                    let mut clicked_fix: Option<(String, String)> = None;
                     for item in &app.diag_items {
                         let dot_c = match item.status.as_str() {
                             "ok" => ACCENT_ACTIVE_BRIGHT,
@@ -870,12 +1107,58 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                     status_dot(ui, dot_c, 7.5);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.label(
-                                            RichText::new(&item.title)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(TEXT_PRIMARY),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&item.title)
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            if let Some(ref action) = item.fix_action {
+                                                let needs_admin = action != "open_proxy_settings";
+                                                let is_fixing = app.fixing_diag_id.as_deref()
+                                                    == Some(item.id.as_str());
+                                                let btn_enabled = !app.running_diag
+                                                    && app.fixing_diag_id.is_none()
+                                                    && (!needs_admin || app.is_admin);
+                                                let lbl = if is_fixing {
+                                                    "..."
+                                                } else {
+                                                    item.fix_label
+                                                        .as_deref()
+                                                        .unwrap_or("Исправить")
+                                                };
+                                                let kind = if needs_admin {
+                                                    BtnKind::Accent
+                                                } else {
+                                                    BtnKind::Normal
+                                                };
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let mut resp = compact_button(
+                                                            ui,
+                                                            lbl,
+                                                            kind,
+                                                            btn_enabled,
+                                                        );
+                                                        if needs_admin && !app.is_admin {
+                                                            resp = resp.on_hover_text(
+                                                                "Требуются права администратора",
+                                                            );
+                                                        }
+                                                        if resp.clicked() {
+                                                            clicked_fix = Some((
+                                                                item.id.clone(),
+                                                                action.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(&item.detail)
@@ -888,6 +1171,11 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 });
                             });
                         ui.add_space(4.0);
+                    }
+
+                    if let Some((id, action)) = clicked_fix {
+                        app.fixing_diag_id = Some(id);
+                        app.core.spawn_apply_diagnostic_fix(action);
                     }
                 }
             });
@@ -942,6 +1230,119 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         }
                     });
                 });
+            });
+
+            ui.add_space(7.0);
+
+            // 5. Лог движка winws2 (сворачиваемый)
+            glass_card_full(ui, None, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("Лог движка winws2")
+                                .size(13.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new("Последние 8 КБ вывода stdout / stderr")
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_lbl = if app.engine_log_expanded {
+                            "Скрыть"
+                        } else {
+                            "Показать"
+                        };
+                        if action_button(ui, toggle_lbl, BtnKind::Normal, true).clicked() {
+                            app.engine_log_expanded = !app.engine_log_expanded;
+                            if app.engine_log_expanded {
+                                app.engine_log_text = app.core.engine_logs_snapshot();
+                                app.engine_log_last_refresh = Instant::now();
+                            }
+                        }
+                    });
+                });
+
+                if app.engine_log_expanded {
+                    if app.process.state == "running" {
+                        if app.engine_log_last_refresh.elapsed() >= Duration::from_secs(2) {
+                            app.engine_log_text = app.core.engine_logs_snapshot();
+                            app.engine_log_last_refresh = Instant::now();
+                        }
+                        ui.ctx().request_repaint_after(Duration::from_secs(2));
+                    }
+
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        if action_button(ui, "Обновить", BtnKind::Normal, true).clicked() {
+                            app.engine_log_text = app.core.engine_logs_snapshot();
+                            app.engine_log_last_refresh = Instant::now();
+                        }
+                        if action_button(
+                            ui,
+                            "Копировать",
+                            BtnKind::Normal,
+                            !app.engine_log_text.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().copy_text(app.engine_log_text.clone());
+                            app.show_toast("Лог движка скопирован в буфер", false);
+                        }
+                        if action_button(
+                            ui,
+                            "Очистить",
+                            BtnKind::Danger,
+                            !app.engine_log_text.is_empty(),
+                        )
+                        .clicked()
+                        {
+                            app.core.clear_engine_logs();
+                            app.engine_log_text.clear();
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    let log_w = ui.available_width();
+                    Frame::new()
+                        .fill(INPUT_BG)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width((log_w - 16.0).max(120.0));
+                            egui::ScrollArea::vertical()
+                                .id_salt("engine_log_scroll")
+                                .max_height(150.0)
+                                .auto_shrink([false, true])
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    if app.engine_log_text.trim().is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "Лог пуст — запустите обход, чтобы увидеть вывод движка.",
+                                            )
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&app.engine_log_text)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        });
+                }
             });
 
             ui.add_space(8.0);
@@ -1232,6 +1633,53 @@ fn setting_toggle_row(
     });
 
     changed
+}
+
+fn compact_button(ui: &mut Ui, label: &str, kind: BtnKind, enabled: bool) -> egui::Response {
+    let (fill, stroke, text) = match kind {
+        BtnKind::Normal => (
+            Color32::from_rgb(26, 33, 47),
+            Color32::from_rgb(54, 65, 85),
+            TEXT_PRIMARY,
+        ),
+        BtnKind::Accent => (
+            Color32::from_rgba_unmultiplied(16, 185, 129, 44),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 118),
+            ACCENT_MINT,
+        ),
+        BtnKind::Danger => (
+            Color32::from_rgba_unmultiplied(239, 68, 68, 38),
+            Color32::from_rgba_unmultiplied(239, 68, 68, 110),
+            ACCENT_ROSE,
+        ),
+    };
+
+    let btn = egui::Button::new(RichText::new(label).size(11.0).color(if enabled {
+        text
+    } else {
+        TEXT_MUTED
+    }))
+    .fill(if enabled {
+        fill
+    } else {
+        Color32::from_rgb(20, 25, 36)
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if enabled { stroke } else { CARD_BORDER },
+    ))
+    .corner_radius(CornerRadius::same(7))
+    .min_size(Vec2::new(0.0, 23.0));
+
+    ui.add_enabled(enabled, btn)
+}
+
+fn list_contains_domain(content: &str, domain: &str) -> bool {
+    let target = domain.trim().to_lowercase();
+    content
+        .lines()
+        .map(str::trim)
+        .any(|l| !l.starts_with('#') && l.eq_ignore_ascii_case(&target))
 }
 
 fn info_banner(ui: &mut Ui, msg: &str, color: Color32) {

@@ -34,6 +34,53 @@ pub struct DiagnosticItem {
     pub title: String,
     pub status: String, // "ok" | "warn" | "error"
     pub detail: String,
+    pub fix_action: Option<String>,
+    pub fix_label: Option<String>,
+}
+
+const ALLOWED_BYPASS_SERVICES: &[&str] = &[
+    "goodbyedpi",
+    "discordfix_zapret",
+    "winws1",
+    "winws2",
+    "zapret",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiagnosticFixKind {
+    EnableTcpTimestamps,
+    OpenProxySettings,
+    StartBfe,
+    StopBypassServices(Vec<String>),
+}
+
+fn parse_diagnostic_fix_action(action: &str) -> Result<DiagnosticFixKind, String> {
+    let trimmed = action.trim();
+    match trimmed {
+        "enable_tcp_timestamps" => Ok(DiagnosticFixKind::EnableTcpTimestamps),
+        "open_proxy_settings" => Ok(DiagnosticFixKind::OpenProxySettings),
+        "start_bfe" => Ok(DiagnosticFixKind::StartBfe),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("stop_bypass_services:") {
+                let mut services = Vec::new();
+                for part in rest.split(',') {
+                    let svc = part.trim().to_lowercase();
+                    if svc.is_empty() || !ALLOWED_BYPASS_SERVICES.contains(&svc.as_str()) {
+                        return Err(format!("Недопустимое имя службы для остановки: {part}"));
+                    }
+                    if !services.contains(&svc) {
+                        services.push(svc);
+                    }
+                }
+                if services.is_empty() {
+                    return Err("Список служб для остановки пуст.".to_string());
+                }
+                Ok(DiagnosticFixKind::StopBypassServices(services))
+            } else {
+                Err(format!("Неизвестное действие исправления: {trimmed}"))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,18 +177,24 @@ fn decode_codepage_windows(bytes: &[u8], codepage: u32) -> Option<String> {
 }
 
 fn run_silent(program: &str, args: &[&str]) -> Option<String> {
+    run_silent_status(program, args).ok().map(|(_, s)| s)
+}
+
+fn run_silent_status(program: &str, args: &[&str]) -> Result<(bool, String), String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output().ok()?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Не удалось запустить {program}: {e}"))?;
     let mut combined = decode_console_output(&out.stdout);
     if !out.stderr.is_empty() {
         combined.push('\n');
         combined.push_str(&decode_console_output(&out.stderr));
     }
-    Some(combined)
+    Ok((out.status.success(), combined))
 }
 
 pub fn read_local_zapret_version(zapret_dir: &Path) -> String {
@@ -179,6 +232,8 @@ pub fn run_diagnostics(
             title: "Права администратора".into(),
             status: "ok".into(),
             detail: "Запущено с правами администратора".into(),
+            fix_action: None,
+            fix_label: None,
         }
     } else {
         DiagnosticItem {
@@ -186,6 +241,8 @@ pub fn run_diagnostics(
             title: "Права администратора".into(),
             status: "error".into(),
             detail: "Нет прав администратора — драйвер WinDivert не запустится".into(),
+            fix_action: None,
+            fix_label: None,
         }
     });
 
@@ -199,6 +256,8 @@ pub fn run_diagnostics(
             title: "Служба BFE".into(),
             status: "ok".into(),
             detail: "Base Filtering Engine работает".into(),
+            fix_action: None,
+            fix_label: None,
         }
     } else {
         DiagnosticItem {
@@ -206,6 +265,8 @@ pub fn run_diagnostics(
             title: "Служба BFE".into(),
             status: "error".into(),
             detail: "Служба BFE не запущена — необходима для WinDivert".into(),
+            fix_action: Some("start_bfe".into()),
+            fix_label: Some("Запустить".into()),
         }
     });
 
@@ -219,6 +280,8 @@ pub fn run_diagnostics(
             title: "TCP Timestamps".into(),
             status: "ok".into(),
             detail: "Включены".into(),
+            fix_action: None,
+            fix_label: None,
         }
     } else {
         DiagnosticItem {
@@ -227,6 +290,8 @@ pub fn run_diagnostics(
             status: "warn".into(),
             detail: "Выключены (рекомендуется netsh interface tcp set global timestamps=enabled)"
                 .into(),
+            fix_action: Some("enable_tcp_timestamps".into()),
+            fix_label: Some("Включить".into()),
         }
     });
 
@@ -248,6 +313,8 @@ pub fn run_diagnostics(
             title: "Системный прокси".into(),
             status: "ok".into(),
             detail: "Отключён".into(),
+            fix_action: None,
+            fix_label: None,
         }
     } else {
         DiagnosticItem {
@@ -255,6 +322,8 @@ pub fn run_diagnostics(
             title: "Системный прокси".into(),
             status: "warn".into(),
             detail: "Включён системный прокси — может мешать обходу".into(),
+            fix_action: Some("open_proxy_settings".into()),
+            fix_label: Some("Настройки".into()),
         }
     });
 
@@ -287,6 +356,8 @@ pub fn run_diagnostics(
             title: "Конфликтный софт".into(),
             status: "ok".into(),
             detail: "AdGuard / Killer / Check Point / SmartByte не найдены".into(),
+            fix_action: None,
+            fix_label: None,
         }
     } else {
         DiagnosticItem {
@@ -294,12 +365,14 @@ pub fn run_diagnostics(
             title: "Конфликтный софт".into(),
             status: "warn".into(),
             detail: format!("Найдено: {}", conflicts.join(", ")),
+            fix_action: None,
+            fix_label: None,
         }
     });
 
     // 6. Сторонние службы обхода DPI
     let mut bypass_conflicts: Vec<&str> = Vec::new();
-    for svc in ["goodbyedpi", "discordfix_zapret", "winws1", "winws2", "zapret"] {
+    for svc in ALLOWED_BYPASS_SERVICES {
         let running = run_silent("sc", &["query", svc])
             .map(|s| s.to_uppercase().contains("RUNNING"))
             .unwrap_or(false);
@@ -313,6 +386,8 @@ pub fn run_diagnostics(
             title: "Сторонние службы DPI".into(),
             status: "ok".into(),
             detail: "Конфликтующие службы не запущены".into(),
+            fix_action: None,
+            fix_label: None,
         }
     } else {
         DiagnosticItem {
@@ -320,6 +395,11 @@ pub fn run_diagnostics(
             title: "Сторонние службы DPI".into(),
             status: "warn".into(),
             detail: format!("Активна служба: {}", bypass_conflicts.join(", ")),
+            fix_action: Some(format!(
+                "stop_bypass_services:{}",
+                bypass_conflicts.join(",")
+            )),
+            fix_label: Some("Остановить".into()),
         }
     });
 
@@ -336,6 +416,8 @@ pub fn run_diagnostics(
                 title: "Путь к zapret".into(),
                 status: "warn".into(),
                 detail: format!("Содержит кириллицу или OneDrive: {s}"),
+                fix_action: None,
+                fix_label: None,
             });
         } else {
             items.push(DiagnosticItem {
@@ -343,6 +425,8 @@ pub fn run_diagnostics(
                 title: "Путь к zapret".into(),
                 status: "ok".into(),
                 detail: format!("Корректный ASCII-путь ({s})"),
+                fix_action: None,
+                fix_label: None,
             });
         }
     }
@@ -363,6 +447,8 @@ pub fn run_diagnostics(
         title: "Целостность и подписи".into(),
         status: integrity_rep.status,
         detail: integrity_rep.detail,
+        fix_action: None,
+        fix_label: None,
     });
 
     let mut report = String::from("=== Диагностика Zapret UI ===\n");
@@ -921,6 +1007,140 @@ pub async fn download_app_installer(updates_dir: Option<&Path>) -> Result<Verifi
     })
 }
 
+/// Применяет безопасное исправление для одного пункта диагностики по строгому allowlist.
+pub fn apply_diagnostic_fix(action: &str, is_admin: bool) -> Result<ActionResult, String> {
+    match parse_diagnostic_fix_action(action)? {
+        DiagnosticFixKind::EnableTcpTimestamps => {
+            if !is_admin {
+                return Err("Для включения TCP Timestamps нужны права администратора.".to_string());
+            }
+            let (ok, out) = run_silent_status(
+                "netsh",
+                &["interface", "tcp", "set", "global", "timestamps=enabled"],
+            )?;
+            let enabled = run_silent("netsh", &["interface", "tcp", "show", "global"])
+                .map(|s| parse_tcp_timestamps_enabled(&s))
+                .unwrap_or(false);
+            if ok && enabled {
+                Ok(ActionResult {
+                    ok: true,
+                    message: "TCP Timestamps включены.".to_string(),
+                })
+            } else {
+                let detail = out.trim();
+                if detail.is_empty() {
+                    Err("Не удалось включить TCP Timestamps.".to_string())
+                } else {
+                    Err(format!("Не удалось включить TCP Timestamps: {detail}"))
+                }
+            }
+        }
+        DiagnosticFixKind::OpenProxySettings => {
+            open_windows_proxy_settings()?;
+            Ok(ActionResult {
+                ok: true,
+                message: "Открыты настройки прокси Windows.".to_string(),
+            })
+        }
+        DiagnosticFixKind::StartBfe => {
+            if !is_admin {
+                return Err("Для запуска службы BFE нужны права администратора.".to_string());
+            }
+            let (_ok, out) = run_silent_status("sc", &["start", "BFE"])?;
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let active = run_silent("sc", &["query", "BFE"])
+                .map(|s| {
+                    let up = s.to_uppercase();
+                    up.contains("RUNNING") || up.contains("START_PENDING")
+                })
+                .unwrap_or(false);
+            if active {
+                Ok(ActionResult {
+                    ok: true,
+                    message: "Служба BFE запущена.".to_string(),
+                })
+            } else {
+                let detail = out.trim();
+                if detail.is_empty() {
+                    Err("Не удалось запустить службу BFE.".to_string())
+                } else {
+                    Err(format!("Не удалось запустить службу BFE: {detail}"))
+                }
+            }
+        }
+        DiagnosticFixKind::StopBypassServices(services) => {
+            if !is_admin {
+                return Err(
+                    "Для остановки конфликтующих служб нужны права администратора.".to_string(),
+                );
+            }
+            let mut stopped = Vec::new();
+            let mut last_err = String::new();
+            for svc in &services {
+                match run_silent_status("sc", &["stop", svc]) {
+                    Ok((true, _)) => stopped.push(svc.clone()),
+                    Ok((false, out)) => {
+                        let d = out.trim().to_string();
+                        if !d.is_empty() {
+                            last_err = d;
+                        }
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if stopped.is_empty() {
+                if last_err.is_empty() {
+                    Err("Не удалось остановить конфликтующие службы.".to_string())
+                } else {
+                    Err(format!(
+                        "Не удалось остановить конфликтующие службы: {last_err}"
+                    ))
+                }
+            } else {
+                Ok(ActionResult {
+                    ok: true,
+                    message: format!("Остановлены службы: {}.", stopped.join(", ")),
+                })
+            }
+        }
+    }
+}
+
+pub fn open_windows_proxy_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = std::ffi::OsStr::new("ms-settings:network-proxy")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err("Не удалось открыть настройки прокси Windows.".to_string());
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Настройки прокси доступны только на Windows.".to_string())
+    }
+}
+
 /// Открывает разрешённую ссылку GitHub в браузере по умолчанию пользователя (без привязки к Edge).
 pub fn open_github_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
@@ -1000,5 +1220,34 @@ mod tests {
         let cp866_bytes = [0xA2u8, 0xAA, 0xAB, 0xEE, 0xE7, 0xA5, 0xAD, 0xAE];
         let decoded = decode_codepage_windows(&cp866_bytes, 866).unwrap();
         assert_eq!(decoded, "включено");
+    }
+
+    #[test]
+    fn validates_diagnostic_fix_action_allowlist() {
+        assert_eq!(
+            parse_diagnostic_fix_action("enable_tcp_timestamps").unwrap(),
+            DiagnosticFixKind::EnableTcpTimestamps
+        );
+        assert_eq!(
+            parse_diagnostic_fix_action("open_proxy_settings").unwrap(),
+            DiagnosticFixKind::OpenProxySettings
+        );
+        assert_eq!(
+            parse_diagnostic_fix_action("start_bfe").unwrap(),
+            DiagnosticFixKind::StartBfe
+        );
+        assert_eq!(
+            parse_diagnostic_fix_action("stop_bypass_services:goodbyedpi,winws2").unwrap(),
+            DiagnosticFixKind::StopBypassServices(vec![
+                "goodbyedpi".to_string(),
+                "winws2".to_string()
+            ])
+        );
+
+        assert!(parse_diagnostic_fix_action("unknown_action").is_err());
+        assert!(parse_diagnostic_fix_action("stop_bypass_services:").is_err());
+        assert!(parse_diagnostic_fix_action("stop_bypass_services:powershell").is_err());
+        assert!(parse_diagnostic_fix_action("stop_bypass_services:goodbyedpi&calc").is_err());
+        assert!(parse_diagnostic_fix_action("stop_bypass_services:winws2,customsvc").is_err());
     }
 }

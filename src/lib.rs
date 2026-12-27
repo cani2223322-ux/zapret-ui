@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
     let (core, ui_rx) = AppCore::new();
+    core.start_auto_recovery_watchdog();
     let initial = core.initial_snapshot();
 
     let launched_via_autostart = std::env::args().any(|a| a == "--autostart");

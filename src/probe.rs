@@ -11,6 +11,15 @@ pub struct ServiceCheck {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CustomSiteCheck {
+    pub domain: String,
+    pub status: String, // "online" | "offline"
+    pub latency_ms: Option<u64>,
+    pub http_code: Option<u16>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ServicesProbeResult {
     pub discord: ServiceCheck,
     pub youtube: ServiceCheck,
@@ -129,6 +138,74 @@ pub async fn probe_for_autotest() -> StrategyProbeResult {
     }
 }
 
+pub fn normalize_probe_domain(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return Err("Введите корректный домен, например chatgpt.com".to_string());
+    }
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    {
+        s = rest.to_string();
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host.to_string();
+    }
+    if let Some((host, _)) = s.split_once('?') {
+        s = host.to_string();
+    }
+    if let Some((host, _)) = s.split_once('#') {
+        s = host.to_string();
+    }
+    if let Some((host, _port)) = s.split_once(':') {
+        s = host.to_string();
+    }
+    s = s.trim_start_matches("www.").to_lowercase();
+
+    if s.is_empty()
+        || s.contains(char::is_whitespace)
+        || s == "localhost"
+        || !s.contains('.')
+        || s.contains("..")
+        || s.starts_with('.')
+        || s.ends_with('.')
+        || s.split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return Err("Введите корректный домен, например chatgpt.com".to_string());
+    }
+
+    Ok(s)
+}
+
+pub async fn check_custom_site(raw_input: &str) -> Result<CustomSiteCheck, String> {
+    let domain = normalize_probe_domain(raw_input)?;
+    let client = build_client(4, 3)?;
+    let check = probe_endpoint(&client, &format!("https://{domain}")).await;
+    Ok(CustomSiteCheck {
+        domain,
+        status: check.status,
+        latency_ms: check.latency_ms,
+        http_code: check.http_code,
+        error: check.error,
+    })
+}
+
+pub async fn check_internet_alive() -> bool {
+    let Ok(client) = build_client(3, 2) else {
+        return false;
+    };
+    let (a, b) = tokio::join!(
+        probe_endpoint(&client, "https://ya.ru"),
+        probe_endpoint(&client, "http://www.msftconnecttest.com/connecttest.txt"),
+    );
+    a.status == "online" || b.status == "online"
+}
+
 async fn probe_endpoint(client: &reqwest::Client, url: &str) -> ServiceCheck {
     let started = Instant::now();
     match client.get(url).send().await {
@@ -166,5 +243,31 @@ async fn probe_endpoint(client: &reqwest::Client, url: &str) -> ServiceCheck {
                 error: Some(msg),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_valid_probe_domains_and_rejects_invalid() {
+        assert_eq!(
+            normalize_probe_domain("https://www.ChatGPT.com:443/chat?q=1#top").unwrap(),
+            "chatgpt.com"
+        );
+        assert_eq!(normalize_probe_domain("soundcloud.com").unwrap(), "soundcloud.com");
+        assert_eq!(normalize_probe_domain("http://sub.domain-1.io/path").unwrap(), "sub.domain-1.io");
+
+        assert!(normalize_probe_domain("").is_err());
+        assert!(normalize_probe_domain("   ").is_err());
+        assert!(normalize_probe_domain("localhost").is_err());
+        assert!(normalize_probe_domain("nodot").is_err());
+        assert!(normalize_probe_domain("bad domain.com").is_err());
+        assert!(normalize_probe_domain("a..b.com").is_err());
+        assert!(normalize_probe_domain("-bad.com").is_err());
+        assert!(normalize_probe_domain("bad-.com").is_err());
+        assert!(normalize_probe_domain(".bad.com").is_err());
+        assert!(normalize_probe_domain("bad.com.").is_err());
     }
 }

@@ -11,14 +11,15 @@ use crate::filters::{
 };
 use crate::integrity::{hash_store_path_from_config, sha256_file_hex, verify_before_launch};
 use crate::lists::{
-    add_user_list_entry, read_user_list, save_user_list, AddListEntryOutcome, UserListData,
+    add_user_list_entries_batch, add_user_list_entry, read_user_list, save_user_list,
+    AddListEntryOutcome, BatchAddListOutcome, UserListData,
 };
-use crate::probe::{self, ServicesProbeResult};
+use crate::probe::{self, CustomSiteCheck, ServicesProbeResult};
 use crate::process::{start_process, ProcessExitCallback, ProcessManager, ProcessStatus};
 use crate::strategy::{parse_strategy_bat, scan_strategies, StrategyItem};
 use crate::tools::{
-    check_app_update, check_zapret_update, clear_discord_cache, download_app_installer,
-    read_local_zapret_version, run_diagnostics, update_ipset_from_github,
+    apply_diagnostic_fix, check_app_update, check_zapret_update, clear_discord_cache,
+    download_app_installer, read_local_zapret_version, run_diagnostics, update_ipset_from_github,
     update_zapret_from_github, ActionResult, AppUpdateCheck, DiagnosticsReport, UpdateCheckResult,
 };
 use crate::tray::TrayVisualState;
@@ -39,6 +40,7 @@ pub struct InitialSnapshot {
     pub minimize_to_tray: bool,
     pub auto_start_bypass: bool,
     pub start_minimized: bool,
+    pub auto_recover_bypass: bool,
     pub autostart_with_windows: bool,
     pub autotest_results: BTreeMap<String, StrategyAutotestScore>,
     pub strategies: Vec<StrategyItem>,
@@ -95,7 +97,20 @@ pub enum UiEvent {
         process: Option<ProcessStatus>,
         restarted: bool,
     },
+    UserListBatchAdded {
+        result: Result<BatchAddListOutcome, String>,
+        process: Option<ProcessStatus>,
+        restarted: bool,
+    },
+    CustomSiteChecked(Result<CustomSiteCheck, String>),
     DiagnosticsReady(Result<DiagnosticsReport, String>),
+    DiagnosticFixApplied(Result<ActionResult, String>),
+    AutoRecoveryNotice {
+        message: String,
+        status: ProcessStatus,
+        selected_strategy: Option<String>,
+        refresh_services: bool,
+    },
     DiscordCacheCleared(Result<ActionResult, String>),
     ZapretUpdateChecked(Result<UpdateCheckResult, String>),
     ZapretUpdated {
@@ -246,6 +261,7 @@ impl AppCore {
         let minimize_to_tray = cfg.minimize_to_tray;
         let auto_start_bypass = cfg.auto_start_bypass;
         let start_minimized = cfg.start_minimized;
+        let auto_recover_bypass = cfg.auto_recover_bypass;
         let autotest_results = cfg.last_autotest_results.clone();
         drop(cfg);
 
@@ -266,6 +282,7 @@ impl AppCore {
             minimize_to_tray,
             auto_start_bypass,
             start_minimized,
+            auto_recover_bypass,
             autostart_with_windows: crate::autostart::is_autostart_enabled(),
             autotest_results,
             strategies,
@@ -418,6 +435,166 @@ impl AppCore {
         cfg.start_minimized = enabled;
         save_config(&self.config_path, &cfg)?;
         Ok(enabled)
+    }
+
+    pub fn set_auto_recover_bypass(&self, enabled: bool) -> Result<bool, String> {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.auto_recover_bypass = enabled;
+        save_config(&self.config_path, &cfg)?;
+        Ok(enabled)
+    }
+
+    pub fn engine_logs_snapshot(&self) -> String {
+        self.process
+            .lock()
+            .map(|g| g.recent_logs())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_engine_logs(&self) {
+        if let Ok(mut g) = self.process.lock() {
+            g.clear_logs();
+        }
+    }
+
+    pub fn start_auto_recovery_watchdog(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            use std::time::{Duration, Instant, SystemTime};
+
+            let mut last_wall = SystemTime::now();
+            let mut consecutive_failures = 0u8;
+            let mut restarted_same_once = false;
+            let mut last_recovery_at: Option<Instant> = None;
+
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if core.force_exit.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                let now_wall = SystemTime::now();
+                let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or_default();
+                last_wall = now_wall;
+                let woke_from_sleep = wall_elapsed > Duration::from_secs(90);
+
+                let (enabled, is_running, testing) = {
+                    let cfg_enabled = core.config.lock().unwrap().auto_recover_bypass;
+                    let proc_running = core.process.lock().unwrap().status().state == "running";
+                    let auto_testing = core.autotest.running.load(Ordering::SeqCst);
+                    (cfg_enabled, proc_running, auto_testing)
+                };
+
+                if !enabled || !is_running || testing || !core.is_admin {
+                    consecutive_failures = 0;
+                    restarted_same_once = false;
+                    continue;
+                }
+
+                if let Some(prev) = last_recovery_at {
+                    if prev.elapsed() < Duration::from_secs(90) {
+                        continue;
+                    }
+                }
+
+                if woke_from_sleep {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+
+                let services = probe::check_services().await;
+                if services.discord.status == "online" || services.youtube.status == "online" {
+                    consecutive_failures = 0;
+                    restarted_same_once = false;
+                    continue;
+                }
+
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if !woke_from_sleep && consecutive_failures < 2 {
+                    continue;
+                }
+
+                if !probe::check_internet_alive().await {
+                    consecutive_failures = 1;
+                    continue;
+                }
+
+                let _op = core.process_op_lock.lock().await;
+                if core.force_exit.load(Ordering::SeqCst)
+                    || core.autotest.running.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+                let (still_enabled, still_running, current_strat_opt, saved_results) = {
+                    let cfg = core.config.lock().unwrap();
+                    let proc_running = core.process.lock().unwrap().status().state == "running";
+                    (
+                        cfg.auto_recover_bypass,
+                        proc_running,
+                        cfg.last_strategy.clone(),
+                        cfg.last_autotest_results.clone(),
+                    )
+                };
+                if !still_enabled || !still_running {
+                    continue;
+                }
+
+                let Some(dir) = core.current_effective_dir() else {
+                    continue;
+                };
+                let Some(current_strat) = current_strat_opt else {
+                    continue;
+                };
+
+                let strategies = scan_strategies(&dir).unwrap_or_default();
+                let available_files: Vec<String> =
+                    strategies.iter().map(|s| s.file_name.clone()).collect();
+
+                let (target, switched) = if !restarted_same_once {
+                    restarted_same_once = true;
+                    (current_strat.clone(), false)
+                } else if let Some(fallback) =
+                    select_fallback_strategy(&current_strat, &saved_results, &available_files)
+                {
+                    {
+                        let mut cfg = core.config.lock().unwrap();
+                        cfg.last_strategy = Some(fallback.clone());
+                        let _ = save_config(&core.config_path, &cfg);
+                    }
+                    restarted_same_once = false;
+                    (fallback, true)
+                } else {
+                    (current_strat.clone(), false)
+                };
+
+                let status = core.start_selected_strategy(&dir, target.clone()).await;
+                last_recovery_at = Some(Instant::now());
+                consecutive_failures = 0;
+
+                let display_name = strategies
+                    .iter()
+                    .find(|s| s.file_name == target)
+                    .map(|s| s.display_name.clone())
+                    .unwrap_or_else(|| target.clone());
+
+                let message = if status.state == "error" {
+                    "Автовосстановление не удалось — проверьте стратегию".to_string()
+                } else if switched {
+                    format!("Автовосстановление: переключено на {display_name}")
+                } else if woke_from_sleep {
+                    "Обход перезапущен после выхода из сна".to_string()
+                } else {
+                    "Обход автоматически перезапущен после обрыва связи".to_string()
+                };
+
+                let refresh_services = status.state == "running";
+                core.emit(UiEvent::AutoRecoveryNotice {
+                    message,
+                    status,
+                    selected_strategy: Some(target),
+                    refresh_services,
+                });
+            }
+        });
     }
 
     pub fn spawn_set_autostart_with_windows(self: &Arc<Self>, enabled: bool) {
@@ -1095,6 +1272,65 @@ impl AppCore {
         });
     }
 
+    pub fn spawn_add_user_list_preset(
+        self: &Arc<Self>,
+        kind: String,
+        preset_label: String,
+        domains: Vec<String>,
+    ) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _op = core.process_op_lock.lock().await;
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::UserListBatchAdded {
+                    result: Err("Дождитесь завершения автоподбора стратегий.".to_string()),
+                    process: None,
+                    restarted: false,
+                });
+                return;
+            }
+            let res = core
+                .current_effective_dir()
+                .ok_or_else(|| "Папка zapret не найдена.".to_string())
+                .and_then(|dir| {
+                    let refs: Vec<&str> = domains.iter().map(String::as_str).collect();
+                    add_user_list_entries_batch(&dir, &kind, &preset_label, &refs)
+                });
+            let (process, restarted) = match &res {
+                Ok(out) if out.added_count > 0 => {
+                    let (st, r) = core.restart_if_running().await;
+                    (Some(st), r)
+                }
+                _ => (None, false),
+            };
+            core.emit(UiEvent::UserListBatchAdded {
+                result: res,
+                process,
+                restarted,
+            });
+        });
+    }
+
+    pub fn spawn_check_custom_site(self: &Arc<Self>, raw_input: String) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let res = probe::check_custom_site(&raw_input).await;
+            core.emit(UiEvent::CustomSiteChecked(res));
+        });
+    }
+
+    pub fn spawn_apply_diagnostic_fix(self: &Arc<Self>, action: String) {
+        let core = Arc::clone(self);
+        let is_admin = self.is_admin;
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || apply_diagnostic_fix(&action, is_admin))
+                .await
+                .map_err(|e| format!("Ошибка выполнения исправления: {e}"))
+                .and_then(|r| r);
+            core.emit(UiEvent::DiagnosticFixApplied(res));
+        });
+    }
+
     pub fn spawn_run_diagnostics(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
@@ -1353,5 +1589,96 @@ fn ensure_selected_strategy(cfg: &mut AppConfig, strategies: &[StrategyItem]) {
 
     if !valid_existing {
         cfg.last_strategy = Some(strategies[0].file_name.clone());
+    }
+}
+
+pub(crate) fn select_fallback_strategy(
+    current: &str,
+    results: &BTreeMap<String, StrategyAutotestScore>,
+    available_files: &[String],
+) -> Option<String> {
+    results
+        .iter()
+        .filter(|(name, score)| {
+            score.tier >= 2
+                && name.as_str() != current
+                && available_files.iter().any(|f| f == *name)
+        })
+        .max_by(|(a_name, a_score), (b_name, b_score)| {
+            a_score
+                .tier
+                .cmp(&b_score.tier)
+                .then_with(|| b_score.latency_ms.cmp(&a_score.latency_ms))
+                .then_with(|| b_name.cmp(a_name))
+        })
+        .map(|(name, _)| name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_best_fallback_strategy_skipping_current_and_missing() {
+        let mut results = BTreeMap::new();
+        results.insert(
+            "current.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 40,
+            },
+        );
+        results.insert(
+            "missing.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 30,
+            },
+        );
+        results.insert(
+            "partial.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 1,
+                latency_ms: 20,
+            },
+        );
+        results.insert(
+            "slow_t3.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 150,
+            },
+        );
+        results.insert(
+            "fast_t3.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 85,
+            },
+        );
+        results.insert(
+            "fast_t2.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 2,
+                latency_ms: 50,
+            },
+        );
+
+        let available = vec![
+            "current.bat".to_string(),
+            "partial.bat".to_string(),
+            "slow_t3.bat".to_string(),
+            "fast_t3.bat".to_string(),
+            "fast_t2.bat".to_string(),
+        ];
+
+        assert_eq!(
+            select_fallback_strategy("current.bat", &results, &available).as_deref(),
+            Some("fast_t3.bat")
+        );
+        assert_eq!(
+            select_fallback_strategy("current.bat", &results, &["partial.bat".to_string()]),
+            None
+        );
     }
 }
