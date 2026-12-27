@@ -1368,6 +1368,8 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
 // ============================================================================
 // Модальное окно «О разработчике»
 // ============================================================================
+const DONATE_USDT_BEP20: &str = "0x104EA56eC97149d33E1C9d3098bd24E0664ea5D5";
+
 pub fn render_about_modal(app: &mut ZapretApp, ctx: &egui::Context) {
     if !app.show_about {
         return;
@@ -1512,6 +1514,62 @@ pub fn render_about_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                     app.show_toast(e, true);
                 }
             }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.label(
+                RichText::new("ПОДДЕРЖАТЬ РАЗРАБОТКУ")
+                    .size(10.5)
+                    .strong()
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            let donate_w = ui.available_width();
+            Frame::new()
+                .fill(INPUT_BG)
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width((donate_w - 20.0).max(120.0));
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("USDT (BEP20 / BNB Smart Chain)")
+                                .size(11.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if compact_button(ui, "Копировать", BtnKind::Accent, true).clicked() {
+                                ui.ctx().copy_text(DONATE_USDT_BEP20.to_string());
+                                app.show_toast("Адрес USDT (BEP20) скопирован", false);
+                            }
+                        });
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(DONATE_USDT_BEP20)
+                                .monospace()
+                                .size(10.5)
+                                .color(ACCENT_MINT),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Отправляйте только USDT в сети BEP20 — перевод в другой сети может потеряться.",
+                            )
+                            .size(10.2)
+                            .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                });
 
             ui.add_space(10.0);
             ui.separator();

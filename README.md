@@ -44,6 +44,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\sign-release.ps1
 ```
 
+## Поддержать проект
+
+Проект бесплатный и развивается в свободное время. Если Zapret UI оказался полезным, можно поддержать разработку донатом:
+
+- **USDT (сеть BEP20 / BNB Smart Chain):** `0x104EA56eC97149d33E1C9d3098bd24E0664ea5D5`
+  > Отправляйте только USDT и только в сети BEP20 — перевод в другой сети или другой монетой может потеряться.
+
 ## Благодарности
 
 - [bol-van/zapret](https://github.com/bol-van/zapret) — оригинальное ядро обхода DPI (`winws2`).
