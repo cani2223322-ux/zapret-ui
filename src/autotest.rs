@@ -292,7 +292,7 @@ pub fn spawn_autotest(
             let _ = save_config(&config_path, &cfg);
             cfg.last_autotest_results.clone()
         } else {
-            results.clone()
+            config.lock().unwrap().last_autotest_results.clone()
         };
 
         // Apply best candidate if found and not cancelled; otherwise stop cleanly.

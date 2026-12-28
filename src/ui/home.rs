@@ -265,7 +265,13 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
-                        ui.label(RichText::new(sub_text).size(11.0).color(sub_color));
+                        let sub_resp =
+                            ui.label(RichText::new(sub_text).size(11.0).color(sub_color));
+                        if tg_err {
+                            if let Some(ref err) = app.tg_proxy_status.error {
+                                sub_resp.on_hover_text(err);
+                            }
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if tg_running {
@@ -286,8 +292,18 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 if action_button(ui, "Настроить", BtnKind::Normal, true).clicked() {
                                     app.switch_tab(ActiveTab::Telegram);
                                 }
-                                if action_button(ui, "Вкл", BtnKind::Accent, !app.tg_proxy_busy)
-                                    .clicked()
+                                let enable_lbl = if tg_starting || app.tg_proxy_busy {
+                                    "..."
+                                } else {
+                                    "Вкл"
+                                };
+                                if action_button(
+                                    ui,
+                                    enable_lbl,
+                                    BtnKind::Accent,
+                                    !app.tg_proxy_busy,
+                                )
+                                .clicked()
                                 {
                                     app.toggle_tg_proxy();
                                 }

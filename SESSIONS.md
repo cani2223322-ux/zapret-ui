@@ -198,3 +198,13 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**51/51** passed, 1 ignored), живой тест `live_dns_doh_and_discord_voice_smoke` (**ok** за 0.69 с: `DoH 1.1.1.1` согласован с системным DNS, `discord.com: 162.159.136.232`; `Discord Voice` онлайн, `helsinki`, `59 мс`), `dumpbin /DEPENDENTS` — только системные DLL Windows, NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.31 MiB**).
 - Осталось / next steps:
   - Визуально проверить бейдж `Голос` и модалку Worker после закрытия пользовательского `zapret-ui.exe` (PID `29816`); по команде пользователя выпустить `v0.7.0`.
+
+## 2026-12-28 — Полный сквозной аудит UI и связки UI ↔ backend (10 багов)
+- Сделано:
+  - `src/probe.rs`, `src/backend.rs`: добавлена лёгкая `check_basic_services()` для watchdog (без WSS и 5 RTC TCP-коннектов каждые 30 с).
+  - `src/backend.rs`, `src/autotest.rs`, `src/ui/mod.rs`: ошибка старта автоподбора из UI/трея больше не останавливает работающий обход и не перетирает `process.state`; `AutotestFinished.results` всегда совпадает с `config.json` и заменяет `self.autotest_results` даже при пустом результате.
+  - `src/ui/mod.rs`: перетаскивание шапки считается по фактическим `Rect` пилюли и правых кнопок (без магических чисел); `apply_snapshot(snap, reset_tg_form)` не сбрасывает черновик формы TG при обновлении Flowseal; при `DirChanged` и `BackupImported` полностью сбрасываются `pending_list_after_save`, буферы редактора, `custom_site_result` и (для бэкапа) статус обновлений; `ⓘ` закрывает открытые модалки QR/Worker.
+  - `src/ui/tabs.rs`, `src/ui/telegram.rs`, `src/ui/home.rs`: fallback и кнопка «Повторить» при `filters == None`, увеличен `btn_reserve` в «Списках» (`112`/`214`), «Сохранить» активна только при `is_list_dirty()`, валидация несохранённой формы TG перед «Проверить маршруты», тултип ошибки и `...` для `Telegram Proxy` на «Главной».
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**51/51** passed, 1 ignored), `dumpbin /DEPENDENTS` — только системные DLL Windows, NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.31 MiB**).
+- Осталось / next steps:
+  - Визуально проверить UI после закрытия пользовательского `zapret-ui.exe` (PID `29816`); по команде пользователя выпустить `v0.7.0`.

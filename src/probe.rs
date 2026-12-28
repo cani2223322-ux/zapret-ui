@@ -148,6 +148,27 @@ fn build_client(timeout_secs: u64, connect_secs: u64) -> Result<reqwest::Client,
         .map_err(|e| format!("Ошибка HTTP-клиента: {e}"))
 }
 
+/// Лёгкая проверка только HTTP-доступности Discord и YouTube (для фонового watchdog без WSS и RTC TCP-зондов).
+pub async fn check_basic_services() -> (ServiceCheck, ServiceCheck) {
+    let client = match build_client(4, 3) {
+        Ok(c) => c,
+        Err(err_msg) => {
+            let failed = ServiceCheck {
+                status: "offline".to_string(),
+                latency_ms: None,
+                http_code: None,
+                error: Some(err_msg),
+            };
+            return (failed.clone(), failed);
+        }
+    };
+
+    tokio::join!(
+        probe_endpoint(&client, "https://discord.com/api/v10/gateway"),
+        probe_endpoint(&client, "https://www.youtube.com/generate_204"),
+    )
+}
+
 pub async fn check_services() -> ServicesProbeResult {
     let client = match build_client(4, 3) {
         Ok(c) => c,

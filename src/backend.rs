@@ -890,8 +890,8 @@ impl AppCore {
                 }
 
                 if !crashed_after_running {
-                    let services = probe::check_services().await;
-                    if services.discord.status == "online" || services.youtube.status == "online" {
+                    let (discord, youtube) = probe::check_basic_services().await;
+                    if discord.status == "online" || youtube.status == "online" {
                         consecutive_failures = 0;
                         restarted_same_once = false;
                         tried_fallbacks.clear();
@@ -1080,14 +1080,8 @@ impl AppCore {
         }
         let core = Arc::clone(self);
         if let Err(err) = core.start_autotest(AutotestMode::Full) {
-            core.wake_window_show();
-            let strat = core.config.lock().unwrap().last_strategy.clone();
-            let st = core.process.lock().unwrap().set_error(strat, err);
-            core.sync_tray();
-            core.emit(UiEvent::ProcessChanged {
-                status: st,
-                refresh_services: false,
-            });
+            core.notify_if_hidden("Zapret UI — автоподбор", &err, true);
+            core.emit_toast(err, true);
         }
     }
 

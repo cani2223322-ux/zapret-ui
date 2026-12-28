@@ -150,9 +150,18 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         .on_hover_text("Быстро проверить Direct WS, Domain Fronting, CF Proxy и CF Worker")
                         .clicked()
                     {
-                        app.tg_probing_routes = true;
-                        let override_cfg = build_config_from_ui(app).ok();
-                        app.core.spawn_probe_tg_routes(override_cfg);
+                        if app.is_tg_form_dirty() {
+                            match build_config_from_ui(app) {
+                                Ok(cfg) => {
+                                    app.tg_probing_routes = true;
+                                    app.core.spawn_probe_tg_routes(Some(cfg));
+                                }
+                                Err(err) => app.show_toast(err, true),
+                            }
+                        } else {
+                            app.tg_probing_routes = true;
+                            app.core.spawn_probe_tg_routes(None);
+                        }
                     }
                     if is_running
                         && action_button(ui, "Перезапустить", BtnKind::Normal, !app.tg_proxy_busy)

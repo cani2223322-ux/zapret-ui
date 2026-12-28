@@ -513,8 +513,7 @@ impl ZapretApp {
                 };
             }
             Err(err) => {
-                self.process.state = "error".to_string();
-                self.process.error = Some(err);
+                self.show_toast(err, true);
             }
         }
     }
@@ -542,7 +541,7 @@ impl ZapretApp {
         self.core.spawn_check_zapret_update(silent);
     }
 
-    fn apply_snapshot(&mut self, snap: InitialSnapshot) {
+    fn apply_snapshot(&mut self, snap: InitialSnapshot, reset_tg_form: bool) {
         self.app_version = snap.app_version;
         self.is_admin = snap.is_admin;
         self.zapret_dir = snap.zapret_dir;
@@ -562,16 +561,18 @@ impl ZapretApp {
         self.selected_strategy = snap.selected_strategy;
         self.process = snap.process;
         self.dir_error = snap.dir_error;
-        self.tg_auto_start = snap.tg_proxy_config.auto_start;
-        self.tg_allow_lan = snap.tg_proxy_config.allow_lan;
-        self.tg_port_input = snap.tg_proxy_config.port.to_string();
-        self.tg_secret_input = snap.tg_proxy_config.secret.clone();
-        self.tg_dc_mode =
-            telegram::dc_mode_from_redirects(&snap.tg_proxy_config.dc_redirects).to_string();
-        self.tg_cf_proxy = snap.tg_proxy_config.enable_cf_proxy;
-        self.tg_h2_media = snap.tg_proxy_config.enable_h2_media;
-        self.tg_worker_input = snap.tg_proxy_config.cf_worker_domains.join(", ");
-        self.tg_user_domains_input = snap.tg_proxy_config.cf_user_domains.join(", ");
+        if reset_tg_form {
+            self.tg_auto_start = snap.tg_proxy_config.auto_start;
+            self.tg_allow_lan = snap.tg_proxy_config.allow_lan;
+            self.tg_port_input = snap.tg_proxy_config.port.to_string();
+            self.tg_secret_input = snap.tg_proxy_config.secret.clone();
+            self.tg_dc_mode =
+                telegram::dc_mode_from_redirects(&snap.tg_proxy_config.dc_redirects).to_string();
+            self.tg_cf_proxy = snap.tg_proxy_config.enable_cf_proxy;
+            self.tg_h2_media = snap.tg_proxy_config.enable_h2_media;
+            self.tg_worker_input = snap.tg_proxy_config.cf_worker_domains.join(", ");
+            self.tg_user_domains_input = snap.tg_proxy_config.cf_user_domains.join(", ");
+        }
         self.tg_proxy_config = snap.tg_proxy_config;
         self.tg_proxy_status = snap.tg_proxy_status;
     }
@@ -633,7 +634,11 @@ impl ZapretApp {
                             self.zapret_update_status = None;
                             // Перезагружаем списки из новой папки
                             self.list_loaded_once = false;
+                            self.list_editor_text.clear();
+                            self.list_saved_text.clear();
                             self.pending_list_switch = None;
+                            self.pending_list_after_save = None;
+                            self.custom_site_result = None;
                             if self.active_tab == ActiveTab::Lists {
                                 self.list_busy = true;
                                 self.core
@@ -711,9 +716,7 @@ impl ZapretApp {
                         }
                     }
                     self.process = fin.process;
-                    if !fin.results.is_empty() {
-                        self.autotest_results = fin.results;
-                    }
+                    self.autotest_results = fin.results;
                     self.autotest.last_message = Some(fin.message);
                     self.refresh_engine_log_if_open();
                     self.trigger_refresh_services();
@@ -963,7 +966,7 @@ impl ZapretApp {
                 } => {
                     self.updating_zapret = false;
                     if let Some(snap) = snapshot {
-                        self.apply_snapshot(snap);
+                        self.apply_snapshot(snap, false);
                     }
                     if let Some(f) = filters {
                         self.filters = Some(f);
@@ -1157,9 +1160,15 @@ impl ZapretApp {
                     self.backup_busy = false;
                     match res {
                         Ok((msg, snap)) => {
-                            self.apply_snapshot(snap);
+                            self.apply_snapshot(snap, true);
                             self.list_loaded_once = false;
+                            self.list_editor_text.clear();
+                            self.list_saved_text.clear();
                             self.pending_list_switch = None;
+                            self.pending_list_after_save = None;
+                            self.custom_site_result = None;
+                            self.zapret_update_available = false;
+                            self.zapret_update_status = None;
                             self.core.spawn_load_filters();
                             if self.active_tab == ActiveTab::Lists {
                                 self.list_busy = true;
@@ -1197,31 +1206,8 @@ impl ZapretApp {
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
         );
 
-        let has_update_pill = self
-            .app_update_info
-            .as_ref()
-            .map(|u| u.update_available)
-            .unwrap_or(false);
-        let right_reserve = if has_update_pill { 185.0 } else { 112.0 };
-        let drag_right_limit = rect.right() - right_reserve;
-        // На не-главных вкладках в шапке есть кликабельная статус-пилюля после бейджа движка —
-        // используем две неперекрывающиеся зоны перетаскивания (слева и справа от пилюли).
-        let left_drag_right = if self.active_tab != ActiveTab::Home {
-            (rect.left() + 164.0).min(drag_right_limit)
-        } else {
-            drag_right_limit
-        };
-        let drag_rect =
-            egui::Rect::from_min_max(rect.min, egui::Pos2::new(left_drag_right, rect.bottom()));
-        let drag_resp = ui.interact(
-            drag_rect,
-            ui.scope_id().with("titlebar_drag"),
-            Sense::click_and_drag(),
-        );
-        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        let mut pill_right_edge: Option<f32> = None;
+        let mut pill_rect: Option<egui::Rect> = None;
+        let mut right_controls_left: f32 = rect.right();
 
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 0.0))),
@@ -1372,7 +1358,7 @@ impl ZapretApp {
                                 _ => self.toggle_power(),
                             }
                         }
-                        pill_right_edge = Some(p_rect.right());
+                        pill_rect = Some(p_rect);
                     }
 
                     // Правая группа кнопок заголовка
@@ -1384,8 +1370,10 @@ impl ZapretApp {
                         } else {
                             "Закрыть"
                         };
-                        if titlebar_icon_button(ui, TitleBtnIcon::Close, close_tip, true).clicked()
-                        {
+                        let close_resp =
+                            titlebar_icon_button(ui, TitleBtnIcon::Close, close_tip, true);
+                        right_controls_left = right_controls_left.min(close_resp.rect.left());
+                        if close_resp.clicked() {
                             if self.minimize_to_tray {
                                 self.core.hide_window_to_tray();
                             } else {
@@ -1393,16 +1381,20 @@ impl ZapretApp {
                             }
                         }
 
-                        if titlebar_icon_button(ui, TitleBtnIcon::Minimize, "Свернуть", false)
-                            .clicked()
-                        {
+                        let min_resp =
+                            titlebar_icon_button(ui, TitleBtnIcon::Minimize, "Свернуть", false);
+                        right_controls_left = right_controls_left.min(min_resp.rect.left());
+                        if min_resp.clicked() {
                             ui.ctx()
                                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
 
-                        if titlebar_icon_button(ui, TitleBtnIcon::Info, "О разработчике", false)
-                            .clicked()
-                        {
+                        let info_resp =
+                            titlebar_icon_button(ui, TitleBtnIcon::Info, "О разработчике", false);
+                        right_controls_left = right_controls_left.min(info_resp.rect.left());
+                        if info_resp.clicked() {
+                            self.tg_show_qr_modal = false;
+                            self.tg_show_worker_modal = false;
                             self.show_about = true;
                         }
 
@@ -1421,11 +1413,11 @@ impl ZapretApp {
                                 ))
                                 .corner_radius(CornerRadius::same(99))
                                 .min_size(Vec2::new(0.0, 22.0));
-                                if ui
+                                let upd_resp = ui
                                     .add(pill_btn)
-                                    .on_hover_text("Доступна новая версия Zapret UI")
-                                    .clicked()
-                                {
+                                    .on_hover_text("Доступна новая версия Zapret UI");
+                                right_controls_left = right_controls_left.min(upd_resp.rect.left());
+                                if upd_resp.clicked() {
                                     self.switch_tab(ActiveTab::Tools);
                                 }
                             }
@@ -1434,12 +1426,29 @@ impl ZapretApp {
                 });
             },
         );
-        if let Some(pill_r) = pill_right_edge {
-            let right_drag_left = pill_r + 4.0;
-            if drag_right_limit - right_drag_left > 8.0 {
+
+        let right_limit = (right_controls_left - 4.0).min(rect.right());
+        if let Some(p_rect) = pill_rect {
+            let left_drag_right = (p_rect.left() - 2.0).min(right_limit);
+            if left_drag_right - rect.left() > 8.0 {
+                let left_drag_rect = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::Pos2::new(left_drag_right, rect.bottom()),
+                );
+                let drag_resp = ui.interact(
+                    left_drag_rect,
+                    ui.scope_id().with("titlebar_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
+            let right_drag_left = p_rect.right() + 2.0;
+            if right_limit - right_drag_left > 8.0 {
                 let right_drag_rect = egui::Rect::from_min_max(
                     egui::Pos2::new(right_drag_left, rect.top()),
-                    egui::Pos2::new(drag_right_limit, rect.bottom()),
+                    egui::Pos2::new(right_limit, rect.bottom()),
                 );
                 let right_drag_resp = ui.interact(
                     right_drag_rect,
@@ -1449,6 +1458,19 @@ impl ZapretApp {
                 if right_drag_resp.drag_started_by(egui::PointerButton::Primary) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
+            }
+        } else if right_limit - rect.left() > 8.0 {
+            let drag_rect = egui::Rect::from_min_max(
+                rect.min,
+                egui::Pos2::new(right_limit, rect.bottom()),
+            );
+            let drag_resp = ui.interact(
+                drag_rect,
+                ui.scope_id().with("titlebar_drag"),
+                Sense::click_and_drag(),
+            );
+            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
         }
         ui.advance_cursor_after_rect(rect);

@@ -33,11 +33,26 @@ pub fn render_filters_tab(app: &mut ZapretApp, ui: &mut Ui) {
 
             let Some(filters) = app.filters.clone() else {
                 glass_card_full(ui, None, |ui| {
-                    ui.label(
-                        RichText::new("Загрузка настроек фильтров...")
-                            .size(12.5)
-                            .color(TEXT_SECONDARY),
-                    );
+                    if app.zapret_dir.is_none() {
+                        ui.label(
+                            RichText::new("Папка zapret не выбрана — подключите её на вкладке «Главная».")
+                                .size(12.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Загрузка настроек фильтров...")
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if action_button(ui, "Повторить", BtnKind::Normal, true).clicked() {
+                                    app.core.spawn_load_filters();
+                                }
+                            });
+                        });
+                    }
                 });
                 return;
             };
@@ -343,7 +358,7 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
     let mut trigger_check_site = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let btn_reserve = if is_ipset { 98.0 } else { 196.0 };
+        let btn_reserve = if is_ipset { 112.0 } else { 214.0 };
         let input_w = (ui.available_width() - btn_reserve).max(110.0);
         let te = ui.add_enabled(
             controls_enabled,
@@ -658,7 +673,14 @@ pub fn render_lists_tab(app: &mut ZapretApp, ui: &mut Ui) {
                 } else {
                     "Сохранить"
                 };
-                if action_button(ui, save_label, BtnKind::Accent, controls_enabled).clicked() {
+                if action_button(
+                    ui,
+                    save_label,
+                    BtnKind::Accent,
+                    controls_enabled && app.is_list_dirty(),
+                )
+                .clicked()
+                {
                     app.save_current_list(None);
                 }
                 if app.is_list_dirty()
