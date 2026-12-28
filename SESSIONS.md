@@ -138,3 +138,17 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**38/38** за 0.73 с, +6 новых тестов), пересобран NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.2 MiB**), `dumpbin /DEPENDENTS` — только системные DLL Windows. Обновлён `CHANGELOG.md` (`## Не выпущено`).
 - Осталось / next steps:
   - Визуально проверить 5 вкладок и вкладку «Telegram» после закрытия запущенного `zapret-ui.exe`, протестировать живое подключение Telegram Desktop (`tg://proxy`), и по команде пользователя выпустить релиз (например, `v0.7.0`).
+
+## 2026-12-28 — Повторный аудит Telegram Proxy и UI
+- Сделано:
+  - Проведён повторный аудит всего нового кода и сверка с `Flowseal/tg-ws-proxy` (`bridge.py`, `cf_h2.py`, `pool.py`), плюс живой тест WS Upgrade на `149.154.167.220:443` с `SNI=sprinthost.ru` (`HTTP/1.1 101 Switching Protocols`).
+  - Исправлено 8 багов:
+    - `src/tg_proxy/crypto.rs`: `MAX_SPLITTER_PACKET` (16 МБ) и `saturating_add` в `MsgSplitter::next_packet_len` + тест `msg_splitter_disables_on_oversized_packet_instead_of_stalling`.
+    - `src/tg_proxy/transport.rs`: `parse_domain_list_strict()` (+ тест), backoff 15–120 с в `WsPool`, отмена по `stop_rx` в `WsPool::connect_one`, `CfConnector::connect_cf_ws` и `connect_cf_worker`, очистка просроченных `cooldowns`, в `try_bridge_cf_h2` — корректная обработка пустого `200 OK` (`msgs_ack`), проверка `HTTP/2` и `MAX_H2_PACKET`, 5-секундный `drain_deadline` после EOF клиента.
+    - `src/tg_proxy/mod.rs`: отмена фонового `fetch_remote_cfproxy_domains()` по `stop_rx`, дренаж `active_connections` до 200 мс в `stop_async`, передача `stop_rx` в `connect_cf_worker`/`connect_cf_ws`.
+    - `src/backend.rs`: `is_running()` внутри `tg_proxy_op_lock` в `spawn_toggle_tg_proxy_from_tray`.
+    - `src/ui/home.rs`, `src/ui/telegram.rs`, `src/ui/mod.rs`: отображение `Запуск...` на «Главной», строгая проверка доменов в форме и `is_tg_form_dirty`, обновление статистики при `active_connections > 0` после остановки.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**40/40** за 0.85 с), пересобран NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.21 MiB**), `dumpbin /DEPENDENTS` — только системные DLL Windows. Обновлён `CHANGELOG.md` (`## Не выпущено`).
+  - Примечание: `cargo clippy` не установлен в локальном toolchain (`rustup component add clippy`).
+- Осталось / next steps:
+  - Визуально проверить 5 вкладок и вкладку «Telegram» после закрытия запущенного `zapret-ui.exe`, протестировать живое подключение Telegram Desktop (`tg://proxy`), и по команде пользователя выпустить релиз (например, `v0.7.0`).

@@ -420,7 +420,12 @@ impl TgProxyManager {
                     if *stop_cf.borrow() {
                         break;
                     }
-                    if let Some(remote) = fetch_remote_cfproxy_domains().await {
+                    let fetched = tokio::select! {
+                        biased;
+                        _ = wait_for_stop(&mut stop_cf) => break,
+                        res = fetch_remote_cfproxy_domains() => res,
+                    };
+                    if let Some(remote) = fetched {
                         if *stop_cf.borrow() {
                             break;
                         }
@@ -492,6 +497,13 @@ impl TgProxyManager {
         if let Some(srv) = active {
             let _ = srv.stop_tx.send(true);
             let _ = tokio::time::timeout(Duration::from_secs(2), srv.task).await;
+        }
+        let stats = Arc::clone(&self.stats.lock().unwrap());
+        for _ in 0..20 {
+            if stats.active_connections.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut st = self.state.lock().unwrap();
         st.0 = "stopped".to_string();
@@ -606,7 +618,9 @@ async fn handle_client(
     }
     if !worker_domains.is_empty() {
         if let Some(ip) = fallback_ip {
-            if let Some((mut ws, worker)) = cf_conn.connect_cf_worker(&worker_domains, ip, dc).await
+            if let Some((mut ws, worker)) = cf_conn
+                .connect_cf_worker(&worker_domains, ip, dc, stop_rx.clone())
+                .await
             {
                 if *stop_rx.borrow() {
                     ws.close().await;
@@ -668,7 +682,10 @@ async fn handle_client(
             let _ = clt_writer.shutdown().await;
             return;
         }
-        if let Some((mut ws, domain)) = cf_conn.connect_cf_ws(dc, &balancer).await {
+        if let Some((mut ws, domain)) = cf_conn
+            .connect_cf_ws(dc, &balancer, stop_rx.clone())
+            .await
+        {
             if *stop_rx.borrow() {
                 ws.close().await;
                 let _ = clt_writer.shutdown().await;

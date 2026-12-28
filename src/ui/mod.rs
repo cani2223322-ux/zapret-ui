@@ -11,7 +11,7 @@ use crate::probe::CustomSiteCheck;
 use crate::process::ProcessStatus;
 use crate::single_instance::SingleInstanceGuard;
 use crate::strategy::StrategyItem;
-use crate::tg_proxy::{transport::normalize_domain_list, TgProxyConfig, TgProxyStatus};
+use crate::tg_proxy::{transport::parse_domain_list_strict, TgProxyConfig, TgProxyStatus};
 use crate::tools::{AppUpdateCheck, DiagnosticItem};
 use crate::ui::theme::{
     install_fonts_and_style, nav_tab_button, paint_ambient_backdrop, paint_power_icon, pill_badge,
@@ -326,10 +326,14 @@ impl ZapretApp {
             self.tg_dc_mode != telegram::dc_mode_from_redirects(&self.tg_proxy_config.dc_redirects);
         let cf_changed = self.tg_cf_proxy != self.tg_proxy_config.enable_cf_proxy;
         let h2_changed = self.tg_h2_media != self.tg_proxy_config.enable_h2_media;
-        let worker_changed = normalize_domain_list(&[self.tg_worker_input.clone()])
-            != self.tg_proxy_config.cf_worker_domains;
-        let domains_changed = normalize_domain_list(&[self.tg_user_domains_input.clone()])
-            != self.tg_proxy_config.cf_user_domains;
+        let worker_changed = match parse_domain_list_strict(&self.tg_worker_input) {
+            Ok(list) => list != self.tg_proxy_config.cf_worker_domains,
+            Err(_) => true,
+        };
+        let domains_changed = match parse_domain_list_strict(&self.tg_user_domains_input) {
+            Ok(list) => list != self.tg_proxy_config.cf_user_domains,
+            Err(_) => true,
+        };
         port_changed
             || secret_changed
             || auto_changed

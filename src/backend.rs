@@ -426,8 +426,19 @@ impl AppCore {
     }
 
     pub fn spawn_toggle_tg_proxy_from_tray(self: &Arc<Self>) {
-        let running = self.tg_proxy.is_running();
-        self.spawn_toggle_tg_proxy(!running);
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _op = core.tg_proxy_op_lock.lock().await;
+            let enable = !core.tg_proxy.is_running();
+            let status = if enable {
+                let cfg = core.config.lock().unwrap().tg_proxy.clone();
+                core.tg_proxy.start_async(cfg).await
+            } else {
+                core.tg_proxy.stop_async().await
+            };
+            core.sync_tray();
+            core.emit(UiEvent::TgProxyChanged(status));
+        });
     }
 
     pub fn spawn_restart_tg_proxy(self: &Arc<Self>) {

@@ -20,6 +20,7 @@ pub const PROTO_TAG_SECURE: [u8; 4] = [0xDD, 0xDD, 0xDD, 0xDD];
 
 pub const MAX_H2_PACKET: usize = 4 * 1024 * 1024;
 pub const MAX_PLAIN_PADDING: usize = 256;
+const MAX_SPLITTER_PACKET: usize = 16 * 1024 * 1024;
 
 const RESERVED_STARTS: &[[u8; 4]] = &[
     *b"HEAD",
@@ -366,7 +367,7 @@ impl MsgSplitter {
         }
         if self.proto_tag == PROTO_TAG_ABRIDGED {
             let first = self.plain_buf[offset];
-            let (header_len, payload_len) = if first == 0x7F || first == 0xFF {
+            let (header_len, payload_len): (usize, usize) = if first == 0x7F || first == 0xFF {
                 if avail < 4 {
                     return None;
                 }
@@ -380,10 +381,10 @@ impl MsgSplitter {
             } else {
                 (1, ((first & 0x7F) as usize) * 4)
             };
-            if payload_len == 0 {
+            if payload_len == 0 || payload_len > MAX_SPLITTER_PACKET {
                 return Some(0);
             }
-            let packet_len = header_len + payload_len;
+            let packet_len = header_len.saturating_add(payload_len);
             if avail < packet_len {
                 None
             } else {
@@ -400,10 +401,10 @@ impl MsgSplitter {
                 self.plain_buf[offset + 3],
             ]);
             let payload_len = (raw_len & 0x7FFF_FFFF) as usize;
-            if payload_len == 0 {
+            if payload_len == 0 || payload_len > MAX_SPLITTER_PACKET {
                 return Some(0);
             }
-            let packet_len = 4 + payload_len;
+            let packet_len = 4usize.saturating_add(payload_len);
             if avail < packet_len {
                 None
             } else {
@@ -651,5 +652,17 @@ mod tests {
         );
         assert!(normalize_secret_hex("short").is_err());
         assert!(normalize_secret_hex("zz02030405060708090a0b0c0d0e0f10").is_err());
+    }
+
+    #[test]
+    fn msg_splitter_disables_on_oversized_packet_instead_of_stalling() {
+        let mut s = MsgSplitter::new(PROTO_TAG_INTERMEDIATE);
+        let mut oversized = 50_000_000u32.to_le_bytes().to_vec();
+        oversized.extend_from_slice(&[1, 2, 3, 4]);
+        let parts = s.split(&oversized, &oversized);
+        assert_eq!(parts, vec![oversized]);
+        assert!(s.flush().is_none());
+        let tail = vec![9, 8, 7];
+        assert_eq!(s.split(&tail, &tail), vec![tail]);
     }
 }

@@ -1,6 +1,6 @@
 use crate::tg_proxy::{
     crypto::normalize_secret_hex, format_bytes, generate_random_secret_hex,
-    transport::normalize_domain_list, TgProxyConfig,
+    transport::parse_domain_list_strict, TgProxyConfig,
 };
 use crate::ui::theme::{
     action_button, glass_card_full, pill_badge, segmented_control, toggle_switch, BtnKind,
@@ -13,15 +13,21 @@ use std::time::{Duration, Instant};
 
 pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
     let is_running = app.tg_proxy_status.state == "running";
-    if is_running {
-        if app.tg_status_last_refresh.elapsed() >= Duration::from_millis(1500) {
+    let draining_active = !is_running && app.tg_proxy_status.active_connections > 0;
+    if is_running || draining_active {
+        let interval = if is_running {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(400)
+        };
+        if app.tg_status_last_refresh.elapsed() >= interval {
             app.tg_proxy_status = app.core.tg_proxy_status_snapshot();
             app.tg_status_last_refresh = Instant::now();
             if app.tg_log_expanded {
                 app.tg_log_text = app.core.tg_proxy_logs_snapshot();
             }
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(1500));
+        ui.ctx().request_repaint_after(interval);
     }
 
     egui::ScrollArea::vertical()
@@ -556,8 +562,8 @@ fn build_config_from_ui(app: &ZapretApp) -> Result<TgProxyConfig, String> {
     } else {
         redirects_from_dc_mode(&app.tg_dc_mode)
     };
-    let worker_domains = normalize_domain_list(&[app.tg_worker_input.clone()]);
-    let user_domains = normalize_domain_list(&[app.tg_user_domains_input.clone()]);
+    let worker_domains = parse_domain_list_strict(&app.tg_worker_input)?;
+    let user_domains = parse_domain_list_strict(&app.tg_user_domains_input)?;
     let cfg = TgProxyConfig {
         port,
         secret,

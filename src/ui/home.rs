@@ -215,21 +215,31 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
             // Компактная строка статуса встроенного Telegram Proxy
             {
                 let tg_running = app.tg_proxy_status.state == "running";
+                let tg_starting = app.tg_proxy_status.state == "starting";
                 let tg_err = app.tg_proxy_status.state == "error";
-                let (dot_c, border_tint, sub_text) = if tg_running {
+                let (dot_c, border_tint, sub_text, sub_color) = if tg_running {
                     (
                         ACCENT_ACTIVE_BRIGHT,
                         Some(Color32::from_rgba_unmultiplied(16, 185, 129, 60)),
                         format!("127.0.0.1:{}", app.tg_proxy_status.port),
+                        ACCENT_MINT,
+                    )
+                } else if tg_starting {
+                    (
+                        ACCENT_AMBER,
+                        Some(Color32::from_rgba_unmultiplied(245, 158, 11, 55)),
+                        "Запуск...".to_string(),
+                        ACCENT_AMBER,
                     )
                 } else if tg_err {
                     (
                         ACCENT_ERROR,
                         Some(Color32::from_rgba_unmultiplied(239, 68, 68, 65)),
                         "Ошибка".to_string(),
+                        ACCENT_ROSE,
                     )
                 } else {
-                    (TEXT_MUTED, None, "Выкл".to_string())
+                    (TEXT_MUTED, None, "Выкл".to_string(), TEXT_MUTED)
                 };
                 glass_card_full(ui, border_tint, |ui| {
                     ui.horizontal(|ui| {
@@ -240,11 +250,7 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
-                        ui.label(
-                            RichText::new(sub_text)
-                                .size(11.0)
-                                .color(if tg_running { ACCENT_MINT } else { TEXT_MUTED }),
-                        );
+                        ui.label(RichText::new(sub_text).size(11.0).color(sub_color));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             if tg_running {

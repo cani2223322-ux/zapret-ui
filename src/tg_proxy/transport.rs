@@ -34,6 +34,8 @@ const WS_PATH: &str = "/apiws";
 const WS_PATH_TEST: &str = "/apiws_test";
 const WS_POOL_MAX_PER_BUCKET: usize = 3;
 const WS_POOL_MAX_AGE: Duration = Duration::from_secs(95);
+const WS_FAIL_BACKOFF_INITIAL: Duration = Duration::from_secs(15);
+const WS_FAIL_BACKOFF_MAX: Duration = Duration::from_secs(120);
 const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
 const TCP_BACKOFF_INITIAL: Duration = Duration::from_secs(30);
 const TCP_BACKOFF_MAX: Duration = Duration::from_secs(3600);
@@ -163,6 +165,31 @@ pub fn normalize_domain_list(entries: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+pub fn parse_domain_list_strict(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for token in raw.split([',', ';', ' ', '\n', '\r', '\t']) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean = trimmed
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if !is_valid_domain(&clean) {
+            return Err(format!("Некорректный домен: «{trimmed}»"));
+        }
+        if !out.contains(&clean) {
+            out.push(clean);
+        }
+    }
+    Ok(out)
 }
 
 pub fn parse_dc_redirects(entries: &[String]) -> Result<HashMap<u16, String>, String> {
@@ -308,6 +335,7 @@ pub async fn fetch_remote_cfproxy_domains() -> Option<Vec<String>> {
 pub struct WsPool {
     idle: Mutex<HashMap<(u16, bool, bool), VecDeque<(RawWebSocket, Instant)>>>,
     in_flight: Arc<Mutex<HashMap<(u16, bool, bool), usize>>>,
+    fail_backoff: Mutex<HashMap<(u16, bool, bool), (u32, Instant)>>,
     try_fronting_first: AtomicBool,
 }
 
@@ -333,6 +361,7 @@ impl Default for WsPool {
         Self {
             idle: Mutex::new(HashMap::new()),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            fail_backoff: Mutex::new(HashMap::new()),
             try_fronting_first: AtomicBool::new(false),
         }
     }
@@ -346,6 +375,7 @@ impl WsPool {
                 .drain()
                 .flat_map(|(_, q)| q.into_iter().map(|(ws, _)| ws))
                 .collect();
+            self.fail_backoff.lock().unwrap().clear();
             self.try_fronting_first.store(false, Ordering::Relaxed);
             list
         };
@@ -354,6 +384,31 @@ impl WsPool {
                 ws.close().await;
             });
         }
+    }
+
+    fn is_in_backoff(&self, key: (u16, bool, bool)) -> bool {
+        let mut map = self.fail_backoff.lock().unwrap();
+        if let Some(&(_, until)) = map.get(&key) {
+            if Instant::now() < until {
+                return true;
+            }
+            map.remove(&key);
+        }
+        false
+    }
+
+    fn record_connect_ok(&self, key: (u16, bool, bool)) {
+        self.fail_backoff.lock().unwrap().remove(&key);
+    }
+
+    fn record_connect_fail(&self, key: (u16, bool, bool)) {
+        let mut map = self.fail_backoff.lock().unwrap();
+        let fails = map.get(&key).map(|(f, _)| *f + 1).unwrap_or(1);
+        let mult = 1u64 << (fails - 1).min(4);
+        let delay = Duration::from_secs(
+            (WS_FAIL_BACKOFF_INITIAL.as_secs() * mult).min(WS_FAIL_BACKOFF_MAX.as_secs()),
+        );
+        map.insert(key, (fails, Instant::now() + delay));
     }
 
     pub async fn get(
@@ -400,12 +455,18 @@ impl WsPool {
             });
         }
 
-        if *stop_rx.borrow() {
+        if *stop_rx.borrow() || self.is_in_backoff(key) {
             return None;
         }
         // Если в пуле пусто — открываем напрямую и параллельно ставим прогрев в фон.
-        let ws = self.connect_one(dc, is_media, is_test_dc, &target_ip).await;
+        let mut stop_rx_conn = stop_rx.clone();
+        let ws = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut stop_rx_conn) => None,
+            res = self.connect_one(dc, is_media, is_test_dc, &target_ip, stop_rx.clone()) => res,
+        };
         if let Some(socket) = ws {
+            self.record_connect_ok(key);
             if *stop_rx.borrow() {
                 socket.close().await;
                 return None;
@@ -419,6 +480,9 @@ impl WsPool {
                     .await;
             });
             return Some(socket);
+        }
+        if !*stop_rx.borrow() {
+            self.record_connect_fail(key);
         }
         None
     }
@@ -452,10 +516,10 @@ impl WsPool {
         target_ip: String,
         stop_rx: watch::Receiver<bool>,
     ) {
-        if *stop_rx.borrow() {
+        let key = (dc, is_media, is_test_dc);
+        if *stop_rx.borrow() || self.is_in_backoff(key) {
             return;
         }
-        let key = (dc, is_media, is_test_dc);
         let _guard = {
             let idle_len = self
                 .idle
@@ -476,7 +540,14 @@ impl WsPool {
             }
         };
 
-        if let Some(ws) = self.connect_one(dc, is_media, is_test_dc, &target_ip).await {
+        let mut stop_rx_conn = stop_rx.clone();
+        let ws = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut stop_rx_conn) => None,
+            res = self.connect_one(dc, is_media, is_test_dc, &target_ip, stop_rx.clone()) => res,
+        };
+        if let Some(ws) = ws {
+            self.record_connect_ok(key);
             if *stop_rx.borrow() {
                 ws.close().await;
                 return;
@@ -494,6 +565,8 @@ impl WsPool {
             if let Some(extra) = overflow_ws {
                 extra.close().await;
             }
+        } else if !*stop_rx.borrow() {
+            self.record_connect_fail(key);
         }
     }
 
@@ -503,6 +576,7 @@ impl WsPool {
         is_media: bool,
         is_test_dc: bool,
         target_ip: &str,
+        mut stop_rx: watch::Receiver<bool>,
     ) -> Option<RawWebSocket> {
         let domains = ws_domains(dc, is_media);
         let path = if is_test_dc { WS_PATH_TEST } else { WS_PATH };
@@ -515,15 +589,21 @@ impl WsPool {
 
         for domain in &domains {
             for fronted in modes {
+                if *stop_rx.borrow() {
+                    return None;
+                }
                 let sni = if fronted { Some("sprinthost.ru") } else { None };
                 let timeout = if fronted {
                     Duration::from_secs(7)
                 } else {
                     Duration::from_secs(8)
                 };
-                if let Ok(ws) =
-                    RawWebSocket::connect(target_ip, domain, path, sni, true, timeout).await
-                {
+                let conn_res = tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx) => return None,
+                    res = RawWebSocket::connect(target_ip, domain, path, sni, true, timeout) => res,
+                };
+                if let Ok(ws) = conn_res {
                     self.try_fronting_first.store(fronted, Ordering::Relaxed);
                     return Some(ws);
                 }
@@ -604,7 +684,11 @@ impl CfConnector {
         &self,
         dc: u16,
         balancer: &DcBalancer,
+        mut stop_rx: watch::Receiver<bool>,
     ) -> Option<(RawWebSocket, String)> {
+        if *stop_rx.borrow() {
+            return None;
+        }
         let mut candidates = balancer.candidates_for_dc(dc);
         if candidates.is_empty() {
             return None;
@@ -619,6 +703,9 @@ impl CfConnector {
         let timeout_steps = [3u64, 3, 5, 5, 10];
 
         for (idx, base_domain) in candidates.iter().enumerate() {
+            if *stop_rx.borrow() {
+                return None;
+            }
             let mut use_tls = if timeouts % 2 == 0 {
                 tls_first
             } else {
@@ -640,8 +727,12 @@ impl CfConnector {
 
             let host = format!("kws{dc}.{base_domain}");
             let attempt_timeout = Duration::from_secs(timeout_steps[timeouts.min(4)]);
-            match RawWebSocket::connect(&host, &host, WS_PATH, None, use_tls, attempt_timeout).await
-            {
+            let conn_res = tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut stop_rx) => return None,
+                res = RawWebSocket::connect(&host, &host, WS_PATH, None, use_tls, attempt_timeout) => res,
+            };
+            match conn_res {
                 Ok(ws) => {
                     if use_tls {
                         self.tls_ok.fetch_add(1, Ordering::Relaxed);
@@ -652,10 +743,11 @@ impl CfConnector {
                     return Some((ws, base_domain.clone()));
                 }
                 Err(WsConnectError::Timeout) => {
-                    self.cooldowns
-                        .lock()
-                        .unwrap()
-                        .insert(key, Instant::now() + CF_TIMEOUT_COOLDOWN);
+                    let now = Instant::now();
+                    let mut map = self.cooldowns.lock().unwrap();
+                    map.retain(|_, &mut until| until > now);
+                    map.insert(key, now + CF_TIMEOUT_COOLDOWN);
+                    drop(map);
                     timeouts += 1;
                     if timeouts >= timeout_steps.len() {
                         break;
@@ -676,7 +768,11 @@ impl CfConnector {
         worker_domains: &[String],
         fallback_dst: &str,
         dc: u16,
+        mut stop_rx: watch::Receiver<bool>,
     ) -> Option<(RawWebSocket, String)> {
+        if *stop_rx.borrow() {
+            return None;
+        }
         let mut domains = worker_domains.to_vec();
         if domains.is_empty() {
             return None;
@@ -685,16 +781,22 @@ impl CfConnector {
         let path = format!("/apiws?dst={fallback_dst}&dc={dc}");
         for domain in domains {
             for secure in [true, false] {
-                match RawWebSocket::connect(
-                    &domain,
-                    &domain,
-                    &path,
-                    None,
-                    secure,
-                    Duration::from_secs(8),
-                )
-                .await
-                {
+                if *stop_rx.borrow() {
+                    return None;
+                }
+                let conn_res = tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx) => return None,
+                    res = RawWebSocket::connect(
+                        &domain,
+                        &domain,
+                        &path,
+                        None,
+                        secure,
+                        Duration::from_secs(8),
+                    ) => res,
+                };
+                match conn_res {
                     Ok(ws) => return Some((ws, domain)),
                     Err(WsConnectError::Timeout) => continue,
                     Err(_) => break,
@@ -806,6 +908,7 @@ pub async fn try_bridge_cf_h2(
 
     let (tx_reply, mut rx_reply) = mpsc::channel::<H2Reply>(16);
     let (cancel_tx, mut cancel_rx_up) = watch::channel(false);
+    let (up_done_tx, mut up_done_rx) = watch::channel(false);
     let sem = Arc::new(Semaphore::new(8));
     let clt_dec = &mut ctx.clt_dec;
     let clt_enc = &mut ctx.clt_enc;
@@ -871,6 +974,11 @@ pub async fn try_bridge_cf_h2(
                     return;
                 };
                 let code = r.status().as_u16();
+                if r.version() != reqwest::Version::HTTP_2 {
+                    cf_c.mark_h2_failed(&host_c);
+                    let _ = tx_c.send(H2Reply::FatalUpstream).await;
+                    return;
+                }
                 if matches!(code, 403 | 404 | 429 | 444) {
                     let _ = tx_c.send(H2Reply::TransportError(-(code as i32))).await;
                     return;
@@ -900,7 +1008,11 @@ pub async fn try_bridge_cf_h2(
                     let _ = tx_c.send(H2Reply::FatalUpstream).await;
                     return;
                 };
-                if bytes.is_empty() || bytes.len() % 4 != 0 {
+                if bytes.is_empty() {
+                    // Пустой 200 OK — штатный ответ MTProto /api (например, на msgs_ack).
+                    return;
+                }
+                if bytes.len() % 4 != 0 || bytes.len() > crate::tg_proxy::crypto::MAX_H2_PACKET {
                     cf_c.mark_h2_failed(&host_c);
                     let _ = tx_c.send(H2Reply::FatalUpstream).await;
                     return;
@@ -918,20 +1030,43 @@ pub async fn try_bridge_cf_h2(
                 let _ = tx_c.send(H2Reply::Data(bytes.to_vec())).await;
             });
         }
+        let _ = up_done_tx.send(true);
         drop(tx_reply);
     };
 
     let download_loop = async {
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let item = tokio::select! {
-                biased;
-                _ = wait_for_stop(&mut stop_rx_down) => {
-                    let _ = cancel_tx.send(true);
-                    break;
-                }
-                maybe_item = rx_reply.recv() => match maybe_item {
-                    Some(v) => v,
-                    None => break,
+            let item = match drain_deadline {
+                None => tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx_down) => {
+                        let _ = cancel_tx.send(true);
+                        break;
+                    }
+                    _ = wait_for_stop(&mut up_done_rx) => {
+                        drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                        continue;
+                    }
+                    maybe_item = rx_reply.recv() => match maybe_item {
+                        Some(v) => v,
+                        None => break,
+                    },
+                },
+                Some(deadline) => tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx_down) => {
+                        let _ = cancel_tx.send(true);
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let _ = cancel_tx.send(true);
+                        break;
+                    }
+                    maybe_item = rx_reply.recv() => match maybe_item {
+                        Some(v) => v,
+                        None => break,
+                    },
                 },
             };
             match item {
@@ -1272,5 +1407,17 @@ mod tests {
         assert_eq!(sec.len(), 4 + total);
         assert!((4..=7).contains(&total));
         assert_eq!(&sec[4..8], &err_payload);
+    }
+
+    #[test]
+    fn parse_domain_list_strict_validates_and_rejects_invalid() {
+        let ok = parse_domain_list_strict(
+            "https://Example.COM/path, my-worker.workers.dev; example.com\n",
+        )
+        .unwrap();
+        assert_eq!(ok, vec!["example.com", "my-worker.workers.dev"]);
+        assert!(parse_domain_list_strict("   ").unwrap().is_empty());
+        assert!(parse_domain_list_strict("localhost").is_err());
+        assert!(parse_domain_list_strict("example.com, bad_domain.com").is_err());
     }
 }
