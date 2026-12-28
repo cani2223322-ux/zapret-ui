@@ -1,6 +1,6 @@
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +56,7 @@ pub struct ServicesProbeResult {
 pub struct DnsDomainCheck {
     pub domain: String,
     pub system_ips: Vec<Ipv4Addr>,
+    pub system_bad_ipv6: Option<Ipv6Addr>,
     pub doh_ips: Vec<Ipv4Addr>,
 }
 
@@ -202,8 +203,7 @@ async fn check_discord_voice_with_client(client: &reqwest::Client) -> DiscordVoi
         {
             Ok(ws) => {
                 let elapsed = (started.elapsed().as_millis() as u64).max(1);
-                let (_, mut w) = ws.into_split();
-                w.close_gracefully(&[]).await;
+                ws.close().await;
                 (true, Some(elapsed))
             }
             Err(_) => (false, None),
@@ -266,8 +266,6 @@ async fn check_discord_voice_with_client(client: &reqwest::Client) -> DiscordVoi
                             (true, Some(media_ms), false, Some(first_region), None)
                         }
                     }
-                } else if status.as_u16() < 500 {
-                    (true, Some(media_ms), true, None, None)
                 } else {
                     (false, None, false, None, None)
                 }
@@ -397,6 +395,14 @@ pub fn is_bogon_or_stub_ipv4(ip: Ipv4Addr) -> bool {
         || (o[0] == 100 && (64..=127).contains(&o[1]))
 }
 
+pub fn is_bogon_or_stub_ipv6(ip: Ipv6Addr) -> bool {
+    let s0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (s0 & 0xfe00) == 0xfc00
+        || (s0 & 0xffc0) == 0xfe80
+}
+
 pub fn is_known_cloudflare_discord_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     (o[0] == 162 && o[1] == 159)
@@ -438,7 +444,7 @@ pub fn evaluate_dns_check(
     youtube: &DnsDomainCheck,
     doh_provider: Option<&str>,
 ) -> DnsSpoofVerdict {
-    // 1. Заглушки / приватные / loopback IP
+    // 1. Заглушки / приватные / loopback IP (включая IPv6 ::1 / ::)
     for check in [discord, youtube] {
         if let Some(bad_ip) = check.system_ips.iter().copied().find(|ip| is_bogon_or_stub_ipv4(*ip))
         {
@@ -446,6 +452,16 @@ pub fn evaluate_dns_check(
                 status: "error".to_string(),
                 detail: format!(
                     "Обнаружена DNS-заглушка для {}: системный DNS вернул {bad_ip}. Включите DoH (1.1.1.1 / 8.8.8.8) в Windows.",
+                    check.domain
+                ),
+                suggest_dns_fix: true,
+            };
+        }
+        if let Some(bad_v6) = check.system_bad_ipv6 {
+            return DnsSpoofVerdict {
+                status: "error".to_string(),
+                detail: format!(
+                    "Обнаружена IPv6 DNS-заглушка для {}: системный DNS вернул {bad_v6}. Включите DoH (1.1.1.1 / 8.8.8.8) в Windows.",
                     check.domain
                 ),
                 suggest_dns_fix: true,
@@ -494,28 +510,49 @@ pub fn evaluate_dns_check(
         };
     }
 
-    // 5. Сверка discord.com с DoH и подсетями Cloudflare
-    if !discord.system_ips.is_empty() {
-        let sys_ip = discord.system_ips[0];
-        if !discord.doh_ips.is_empty() {
-            let doh_ip = discord.doh_ips[0];
-            if !shares_slash16(&discord.system_ips, &discord.doh_ips)
-                && !is_known_cloudflare_discord_ipv4(sys_ip)
-            {
+    // 4b. DoH недоступен, но один из доменов не отрезолвился системным DNS
+    if doh_provider.is_none() {
+        for check in [discord, youtube] {
+            if check.system_ips.is_empty() {
                 return DnsSpoofVerdict {
                     status: "warn".to_string(),
                     detail: format!(
-                        "Возможна подмена DNS для {} (системный: {sys_ip}, DoH: {doh_ip}). Рекомендуется DoH 1.1.1.1 / 8.8.8.8.",
+                        "Системный DNS не резолвит {}, а DoH-серверы не ответили — включите DoH в настройках сети.",
+                        check.domain
+                    ),
+                    suggest_dns_fix: true,
+                };
+            }
+        }
+    }
+
+    // 5. Сверка всех системных IP discord.com с DoH и подсетями Cloudflare
+    if !discord.system_ips.is_empty() {
+        if !discord.doh_ips.is_empty() {
+            let doh_ip = discord.doh_ips[0];
+            if let Some(bad_ip) = discord.system_ips.iter().copied().find(|sys_ip| {
+                !shares_slash16(&[*sys_ip], &discord.doh_ips)
+                    && !is_known_cloudflare_discord_ipv4(*sys_ip)
+            }) {
+                return DnsSpoofVerdict {
+                    status: "warn".to_string(),
+                    detail: format!(
+                        "Возможна подмена DNS для {} (системный: {bad_ip}, DoH: {doh_ip}). Рекомендуется DoH 1.1.1.1 / 8.8.8.8.",
                         discord.domain
                     ),
                     suggest_dns_fix: true,
                 };
             }
-        } else if !is_known_cloudflare_discord_ipv4(sys_ip) {
+        } else if let Some(bad_ip) = discord
+            .system_ips
+            .iter()
+            .copied()
+            .find(|sys_ip| !is_known_cloudflare_discord_ipv4(*sys_ip))
+        {
             return DnsSpoofVerdict {
                 status: "warn".to_string(),
                 detail: format!(
-                    "Подозрительный IP для {}: {sys_ip} (не похоже на Cloudflare, DoH недоступен).",
+                    "Подозрительный IP для {}: {bad_ip} (не похоже на Cloudflare, DoH недоступен).",
                     discord.domain
                 ),
                 suggest_dns_fix: true,
@@ -546,26 +583,58 @@ pub fn evaluate_dns_check(
     }
 }
 
-async fn resolve_system_ipv4(domain: &str) -> Vec<Ipv4Addr> {
+async fn resolve_system_dns(domain: &str) -> (Vec<Ipv4Addr>, Option<Ipv6Addr>) {
     let host = (domain, 443);
     let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(host))
         .await
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    let mut out = Vec::new();
+    let mut out_v4 = Vec::new();
+    let mut bad_v6 = None;
     for addr in addrs {
-        if let IpAddr::V4(v4) = addr.ip() {
-            if !out.contains(&v4) {
-                out.push(v4);
+        match addr.ip() {
+            IpAddr::V4(v4) => {
+                if !out_v4.contains(&v4) {
+                    out_v4.push(v4);
+                }
+            }
+            IpAddr::V6(v6) => {
+                if bad_v6.is_none() && is_bogon_or_stub_ipv6(v6) {
+                    bad_v6 = Some(v6);
+                }
             }
         }
     }
-    out
+    (out_v4, bad_v6)
+}
+
+async fn fetch_doh_endpoint(
+    client: &reqwest::Client,
+    label: &'static str,
+    url: String,
+    accept_dns_json: bool,
+) -> Option<(&'static str, Vec<Ipv4Addr>)> {
+    let mut req = client.get(&url);
+    if accept_dns_json {
+        req = req.header("Accept", "application/dns-json");
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let ips = parse_doh_a_records(&body).ok()?;
+    if ips.is_empty() {
+        None
+    } else {
+        Some((label, ips))
+    }
 }
 
 async fn query_doh_a(client: &reqwest::Client, domain: &str) -> Option<(&'static str, Vec<Ipv4Addr>)> {
-    let endpoints = [
+    let mut set = tokio::task::JoinSet::new();
+    for (label, url, accept_dns_json) in [
         (
             "1.1.1.1",
             format!("https://1.1.1.1/dns-query?name={domain}&type=A"),
@@ -576,38 +645,28 @@ async fn query_doh_a(client: &reqwest::Client, domain: &str) -> Option<(&'static
             format!("https://8.8.8.8/resolve?name={domain}&type=A"),
             false,
         ),
-        (
-            "Cloudflare DoH",
-            format!("https://cloudflare-dns.com/dns-query?name={domain}&type=A"),
-            true,
-        ),
-    ];
-
-    for (label, url, accept_dns_json) in endpoints {
-        let mut req = client.get(&url);
-        if accept_dns_json {
-            req = req.header("Accept", "application/dns-json");
-        }
-        let Ok(resp) = req.send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(body) = resp.text().await else {
-            continue;
-        };
-        if let Ok(ips) = parse_doh_a_records(&body) {
-            if !ips.is_empty() {
-                return Some((label, ips));
-            }
+    ] {
+        let c = client.clone();
+        set.spawn(async move { fetch_doh_endpoint(&c, label, url, accept_dns_json).await });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(hit)) = res {
+            set.abort_all();
+            return Some(hit);
         }
     }
-    None
+
+    fetch_doh_endpoint(
+        client,
+        "Cloudflare DoH",
+        format!("https://cloudflare-dns.com/dns-query?name={domain}&type=A"),
+        true,
+    )
+    .await
 }
 
 pub async fn check_dns_spoofing() -> crate::tools::DiagnosticItem {
-    let client = match build_client(4, 3) {
+    let client = match build_client(3, 2) {
         Ok(c) => c,
         Err(err) => {
             return crate::tools::DiagnosticItem {
@@ -621,9 +680,9 @@ pub async fn check_dns_spoofing() -> crate::tools::DiagnosticItem {
         }
     };
 
-    let (d_sys, y_sys, d_doh, y_doh) = tokio::join!(
-        resolve_system_ipv4("discord.com"),
-        resolve_system_ipv4("youtube.com"),
+    let ((d_sys, d_bad_v6), (y_sys, y_bad_v6), d_doh, y_doh) = tokio::join!(
+        resolve_system_dns("discord.com"),
+        resolve_system_dns("youtube.com"),
         query_doh_a(&client, "discord.com"),
         query_doh_a(&client, "youtube.com"),
     );
@@ -632,11 +691,13 @@ pub async fn check_dns_spoofing() -> crate::tools::DiagnosticItem {
     let discord_check = DnsDomainCheck {
         domain: "discord.com".to_string(),
         system_ips: d_sys,
+        system_bad_ipv6: d_bad_v6,
         doh_ips: d_doh.map(|(_, ips)| ips).unwrap_or_default(),
     };
     let youtube_check = DnsDomainCheck {
         domain: "youtube.com".to_string(),
         system_ips: y_sys,
+        system_bad_ipv6: y_bad_v6,
         doh_ips: y_doh.map(|(_, ips)| ips).unwrap_or_default(),
     };
     let verdict = evaluate_dns_check(&discord_check, &youtube_check, doh_provider);
@@ -876,11 +937,13 @@ mod tests {
             &DnsDomainCheck {
                 domain: "discord.com".into(),
                 system_ips: vec![cf1],
+                system_bad_ipv6: None,
                 doh_ips: vec![cf2],
             },
             &DnsDomainCheck {
                 domain: "youtube.com".into(),
                 system_ips: vec![gg1],
+                system_bad_ipv6: None,
                 doh_ips: vec![gg2],
             },
             Some("1.1.1.1"),
@@ -893,11 +956,13 @@ mod tests {
             &DnsDomainCheck {
                 domain: "discord.com".into(),
                 system_ips: vec![Ipv4Addr::new(127, 0, 0, 1)],
+                system_bad_ipv6: None,
                 doh_ips: vec![cf2],
             },
             &DnsDomainCheck {
                 domain: "youtube.com".into(),
                 system_ips: vec![gg1],
+                system_bad_ipv6: None,
                 doh_ips: vec![gg2],
             },
             Some("1.1.1.1"),
@@ -905,15 +970,36 @@ mod tests {
         assert_eq!(stub.status, "error");
         assert!(stub.suggest_dns_fix);
 
+        // IPv6 заглушка ::1
+        let stub_v6 = evaluate_dns_check(
+            &DnsDomainCheck {
+                domain: "discord.com".into(),
+                system_ips: vec![],
+                system_bad_ipv6: Some(Ipv6Addr::LOCALHOST),
+                doh_ips: vec![cf2],
+            },
+            &DnsDomainCheck {
+                domain: "youtube.com".into(),
+                system_ips: vec![gg1],
+                system_bad_ipv6: None,
+                doh_ips: vec![gg2],
+            },
+            Some("1.1.1.1"),
+        );
+        assert_eq!(stub_v6.status, "error");
+        assert!(stub_v6.suggest_dns_fix);
+
         let priv_stub = evaluate_dns_check(
             &DnsDomainCheck {
                 domain: "discord.com".into(),
                 system_ips: vec![cf1],
+                system_bad_ipv6: None,
                 doh_ips: vec![cf2],
             },
             &DnsDomainCheck {
                 domain: "youtube.com".into(),
                 system_ips: vec![Ipv4Addr::new(10, 0, 0, 1)],
+                system_bad_ipv6: None,
                 doh_ips: vec![gg2],
             },
             Some("8.8.8.8"),
@@ -927,11 +1013,13 @@ mod tests {
             &DnsDomainCheck {
                 domain: "discord.com".into(),
                 system_ips: vec![block_ip],
+                system_bad_ipv6: None,
                 doh_ips: vec![cf2],
             },
             &DnsDomainCheck {
                 domain: "youtube.com".into(),
                 system_ips: vec![block_ip],
+                system_bad_ipv6: None,
                 doh_ips: vec![gg2],
             },
             Some("1.1.1.1"),
@@ -944,11 +1032,13 @@ mod tests {
             &DnsDomainCheck {
                 domain: "discord.com".into(),
                 system_ips: vec![],
+                system_bad_ipv6: None,
                 doh_ips: vec![cf2],
             },
             &DnsDomainCheck {
                 domain: "youtube.com".into(),
                 system_ips: vec![gg1],
+                system_bad_ipv6: None,
                 doh_ips: vec![gg2],
             },
             Some("1.1.1.1"),
@@ -956,16 +1046,37 @@ mod tests {
         assert_eq!(nx.status, "warn");
         assert!(nx.suggest_dns_fix);
 
+        // Пустой discord.com при рабочем youtube.com и недоступном DoH (без ложного ok)
+        let partial_no_doh = evaluate_dns_check(
+            &DnsDomainCheck {
+                domain: "discord.com".into(),
+                system_ips: vec![],
+                system_bad_ipv6: None,
+                doh_ips: vec![],
+            },
+            &DnsDomainCheck {
+                domain: "youtube.com".into(),
+                system_ips: vec![gg1],
+                system_bad_ipv6: None,
+                doh_ips: vec![],
+            },
+            None,
+        );
+        assert_eq!(partial_no_doh.status, "warn");
+        assert!(partial_no_doh.suggest_dns_fix);
+
         // Чужой публичный IP для discord.com (не Cloudflare и не совпадает с DoH /16)
         let spoof = evaluate_dns_check(
             &DnsDomainCheck {
                 domain: "discord.com".into(),
                 system_ips: vec![Ipv4Addr::new(185, 65, 148, 2)],
+                system_bad_ipv6: None,
                 doh_ips: vec![cf2],
             },
             &DnsDomainCheck {
                 domain: "youtube.com".into(),
                 system_ips: vec![gg1],
+                system_bad_ipv6: None,
                 doh_ips: vec![gg2],
             },
             Some("1.1.1.1"),
@@ -973,22 +1084,67 @@ mod tests {
         assert_eq!(spoof.status, "warn");
         assert!(spoof.suggest_dns_fix);
 
+        // Подмешанный чужой IP вторым элементом в discord.system_ips
+        let mixed_spoof = evaluate_dns_check(
+            &DnsDomainCheck {
+                domain: "discord.com".into(),
+                system_ips: vec![cf1, Ipv4Addr::new(185, 65, 148, 2)],
+                system_bad_ipv6: None,
+                doh_ips: vec![cf2],
+            },
+            &DnsDomainCheck {
+                domain: "youtube.com".into(),
+                system_ips: vec![gg1],
+                system_bad_ipv6: None,
+                doh_ips: vec![gg2],
+            },
+            Some("1.1.1.1"),
+        );
+        assert_eq!(mixed_spoof.status, "warn");
+        assert!(mixed_spoof.suggest_dns_fix);
+        assert!(mixed_spoof.detail.contains("185.65.148.2"));
+
         // Оффлайн
         let offline = evaluate_dns_check(
             &DnsDomainCheck {
                 domain: "discord.com".into(),
                 system_ips: vec![],
+                system_bad_ipv6: None,
                 doh_ips: vec![],
             },
             &DnsDomainCheck {
                 domain: "youtube.com".into(),
                 system_ips: vec![],
+                system_bad_ipv6: None,
                 doh_ips: vec![],
             },
             None,
         );
         assert_eq!(offline.status, "warn");
         assert!(!offline.suggest_dns_fix);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_dns_doh_and_discord_voice_smoke() {
+        let dns = check_dns_spoofing().await;
+        println!("LIVE DNS: status={} detail={}", dns.status, dns.detail);
+        assert_ne!(dns.detail, "Не удалось проверить DNS (нет ответа от системного DNS и DoH).");
+        assert!(!dns.detail.contains("DoH недоступен"), "DoH failed live: {}", dns.detail);
+
+        let voice = check_discord_voice().await;
+        println!(
+            "LIVE VOICE: status={} latency={:?} region={:?} gw={} media={} rtc={} detail={}",
+            voice.status,
+            voice.latency_ms,
+            voice.region,
+            voice.gateway_ok,
+            voice.media_ok,
+            voice.rtc_tcp_ok,
+            voice.detail
+        );
+        assert!(voice.gateway_ok, "gateway.discord.gg WSS failed: {}", voice.detail);
+        assert!(voice.media_ok, "latency.discord.media/rtc failed: {}", voice.detail);
     }
 
     #[test]

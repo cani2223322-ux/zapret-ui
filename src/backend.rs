@@ -121,7 +121,10 @@ pub enum UiEvent {
     },
     CustomSiteChecked(Result<CustomSiteCheck, String>),
     DiagnosticsReady(Result<DiagnosticsReport, String>),
-    DiagnosticFixApplied(Result<ActionResult, String>),
+    DiagnosticFixApplied {
+        result: Result<ActionResult, String>,
+        rerun_diagnostics: bool,
+    },
     AutoRecoveryNotice {
         message: String,
         status: ProcessStatus,
@@ -1861,12 +1864,19 @@ impl AppCore {
     pub fn spawn_apply_diagnostic_fix(self: &Arc<Self>, action: String) {
         let core = Arc::clone(self);
         let is_admin = self.is_admin;
+        let rerun_diagnostics = !matches!(
+            action.trim(),
+            "open_proxy_settings" | "open_network_settings"
+        );
         self.rt.spawn(async move {
             let res = tokio::task::spawn_blocking(move || apply_diagnostic_fix(&action, is_admin))
                 .await
                 .map_err(|e| format!("Ошибка выполнения исправления: {e}"))
                 .and_then(|r| r);
-            core.emit(UiEvent::DiagnosticFixApplied(res));
+            core.emit(UiEvent::DiagnosticFixApplied {
+                result: res,
+                rerun_diagnostics,
+            });
         });
     }
 

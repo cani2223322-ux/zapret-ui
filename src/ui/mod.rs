@@ -885,12 +885,15 @@ impl ZapretApp {
                         Err(err) => self.show_toast(err, true),
                     }
                 }
-                UiEvent::DiagnosticFixApplied(res) => {
+                UiEvent::DiagnosticFixApplied {
+                    result,
+                    rerun_diagnostics,
+                } => {
                     self.fixing_diag_id = None;
-                    match res {
+                    match result {
                         Ok(r) => {
                             self.show_toast(r.message, false);
-                            if !self.running_diag {
+                            if rerun_diagnostics && !self.running_diag {
                                 self.running_diag = true;
                                 self.core.spawn_run_diagnostics();
                             }

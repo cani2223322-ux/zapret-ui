@@ -1055,14 +1055,17 @@ pub fn apply_diagnostic_fix(action: &str, is_admin: bool) -> Result<ActionResult
             open_windows_proxy_settings()?;
             Ok(ActionResult {
                 ok: true,
-                message: "Открыты настройки прокси Windows.".to_string(),
+                message: "Открыты настройки прокси Windows — после изменений нажмите «Проверить»."
+                    .to_string(),
             })
         }
         DiagnosticFixKind::OpenNetworkSettings => {
             open_windows_network_settings()?;
             Ok(ActionResult {
                 ok: true,
-                message: "Открыты сетевые настройки Windows (DNS).".to_string(),
+                message:
+                    "Открыты сетевые настройки Windows (DNS) — после изменений нажмите «Проверить»."
+                        .to_string(),
             })
         }
         DiagnosticFixKind::StartBfe => {

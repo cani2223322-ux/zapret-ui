@@ -187,3 +187,14 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**51/51** за 0.59 с, +4 новых теста), `dumpbin /DEPENDENTS` — только системные DLL Windows (0 WebView2/Edge/VCRUNTIME), пересобран NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.3 MiB**). Обновлены `CHANGELOG.md` (`## Не выпущено`) и `SESSIONS.md`.
 - Осталось / next steps:
   - Проверить визуально вёрстку бейджа `Голос` и модалки Worker после закрытия пользовательского `zapret-ui.exe` (PID `29816`); по команде пользователя выпустить `v0.7.0`.
+
+## 2026-12-28 — Аудит и исправление 8 багов (DNS DoH, CF Worker, Discord Voice)
+- Сделано:
+  - `src/tg_proxy/transport.rs`: закрыт bypass в `isTelegramDcIp()` (строгая проверка 4 октетов IPv4 `0..=255` вместо простого `startsWith`), укорочены длинные строки `CF_WORKER_JS`, усилен тест.
+  - `src/probe.rs`: добавлены `is_bogon_or_stub_ipv6()` и `system_bad_ipv6` (`::1`, `::`, ULA, link-local), проверка всех IPv4 из `discord.system_ips`, устранён ложный `ok` при `doh_provider.is_none()` и пустом ответе одного домена, параллельная гонка `1.1.1.1`/`8.8.8.8` DoH через `JoinSet` (`3с/2с`), HTTP 2xx для `latency.discord.media/rtc`, `ws.close().await`, 3 новых сценария в unit-тестах и `#[ignore]` живой тест `live_dns_doh_and_discord_voice_smoke`.
+  - `src/tools.rs`, `src/backend.rs`, `src/ui/mod.rs`: `UiEvent::DiagnosticFixApplied { result, rerun_diagnostics }` — отмена пустого пересканирования диагностики после `open_proxy_settings` и `open_network_settings`.
+  - `src/ui/telegram.rs`: `ScrollArea::both()` для кода, `.wrap()` на подсказке, вёрстка кнопок через `horizontal_wrapped`, автопереключение на `general` по «К спискам» (если нет несохранённых правок), взаимоисключение модалок QR/Worker/About.
+  - `src/ui/home.rs`: ровный бейдж `Голос` высотой `18px` через `allocate_exact_size` + `painter` с тултипом по всей площади.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**51/51** passed, 1 ignored), живой тест `live_dns_doh_and_discord_voice_smoke` (**ok** за 0.69 с: `DoH 1.1.1.1` согласован с системным DNS, `discord.com: 162.159.136.232`; `Discord Voice` онлайн, `helsinki`, `59 мс`), `dumpbin /DEPENDENTS` — только системные DLL Windows, NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.31 MiB**).
+- Осталось / next steps:
+  - Визуально проверить бейдж `Голос` и модалку Worker после закрытия пользовательского `zapret-ui.exe` (PID `29816`); по команде пользователя выпустить `v0.7.0`.

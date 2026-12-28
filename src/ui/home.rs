@@ -570,15 +570,30 @@ fn render_service_card(
                         ),
                     };
                     let tip = vdetail.unwrap_or("Проверка Discord Gateway WSS и RTC-узлов");
-                    let badge_resp = Frame::new()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(label).size(9.5).color(fg));
-                        })
-                        .response;
+                    let galley = ui.painter().layout_no_wrap(
+                        label,
+                        egui::FontId::proportional(9.5),
+                        fg,
+                    );
+                    let badge_size = Vec2::new(galley.size().x + 12.0, 18.0);
+                    let (badge_rect, badge_resp) =
+                        ui.allocate_exact_size(badge_size, Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(badge_rect, CornerRadius::same(7), bg);
+                    painter.rect_stroke(
+                        badge_rect,
+                        CornerRadius::same(7),
+                        Stroke::new(1.0, border),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::Pos2::new(
+                            badge_rect.center().x - galley.size().x * 0.5,
+                            badge_rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        fg,
+                    );
                     badge_resp.on_hover_text(tip);
                 }
             });

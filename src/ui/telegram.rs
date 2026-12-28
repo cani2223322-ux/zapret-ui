@@ -137,6 +137,8 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                     {
                         app.tg_cached_lan_ip =
                             app.tg_proxy_status.lan_ip.clone().or_else(detect_lan_ipv4);
+                        app.tg_show_worker_modal = false;
+                        app.show_about = false;
                         app.tg_show_qr_modal = true;
                     }
                     let probe_lbl = if app.tg_probing_routes {
@@ -550,6 +552,8 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                             .on_hover_text("Готовый JS-код и инструкция для деплоя на Cloudflare Workers")
                             .clicked()
                         {
+                            app.tg_show_qr_modal = false;
+                            app.show_about = false;
                             app.tg_show_worker_modal = true;
                         }
                     });
@@ -1188,9 +1192,9 @@ pub fn render_tg_worker_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_width((box_w - 16.0).max(120.0));
-                    egui::ScrollArea::vertical()
+                    egui::ScrollArea::both()
                         .id_salt("tg_worker_code_scroll")
-                        .max_height(190.0)
+                        .max_height(185.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.add(
@@ -1206,16 +1210,19 @@ pub fn render_tg_worker_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                 });
 
             ui.add_space(5.0);
-            ui.label(
-                RichText::new(
-                    "Скрипт разрешает подключение только к официальным IP Telegram DC (149.154.*, 91.105.192.*, 91.108.*).",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Скрипт разрешает подключение только к официальным IP Telegram DC (149.154.*, 91.105.192.*, 91.108.*).",
+                    )
+                    .size(9.9)
+                    .color(TEXT_MUTED),
                 )
-                .size(9.9)
-                .color(TEXT_MUTED),
+                .wrap(),
             );
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 if action_button(ui, "Копировать код", BtnKind::Accent, true).clicked() {
                     ui.ctx().copy_text(CF_WORKER_JS.to_string());
@@ -1235,12 +1242,17 @@ pub fn render_tg_worker_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                 {
                     app.tg_show_worker_modal = false;
                     app.switch_tab(ActiveTab::Lists);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
-                        app.tg_show_worker_modal = false;
+                    if app.current_list_kind != "general" && !app.is_list_dirty() && !app.list_busy
+                    {
+                        app.switch_list_kind("general".to_string());
                     }
-                });
+                }
+            });
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
+                    app.tg_show_worker_modal = false;
+                }
             });
         });
 }

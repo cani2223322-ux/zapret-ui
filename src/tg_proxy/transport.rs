@@ -47,11 +47,20 @@ const CFPROXY_DOMAINS_URL: &str =
 pub const CF_WORKER_JS: &str = r#"import { connect } from "cloudflare:sockets";
 
 function isTelegramDcIp(ip) {
+  if (typeof ip !== "string") return false;
+  const parts = ip.split(".");
+  if (
+    parts.length !== 4 ||
+    !parts.every(
+      (p) => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255
+    )
+  ) {
+    return false;
+  }
   return (
-    typeof ip === "string" &&
-    (ip.startsWith("149.154.") ||
-      ip.startsWith("91.105.192.") ||
-      ip.startsWith("91.108."))
+    ip.startsWith("149.154.") ||
+    ip.startsWith("91.105.192.") ||
+    ip.startsWith("91.108.")
   );
 }
 
@@ -70,7 +79,8 @@ function toBytes(data) {
 
 export default {
   async fetch(request) {
-    if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
+    const up = (request.headers.get("Upgrade") || "").toLowerCase();
+    if (up !== "websocket") {
       return new Response("Expected websocket", { status: 426 });
     }
     const url = new URL(request.url);
@@ -1784,6 +1794,8 @@ mod tests {
         assert!(CF_WORKER_JS.contains("/apiws"));
         assert!(CF_WORKER_JS.contains("cloudflare:sockets"));
         assert!(CF_WORKER_JS.contains("WebSocketPair"));
+        assert!(CF_WORKER_JS.contains("parts.length !== 4"));
+        assert!(CF_WORKER_JS.contains("<= 255"));
         assert!(CF_WORKER_JS.contains("149.154."));
         assert!(CF_WORKER_JS.contains("91.105.192."));
         assert!(CF_WORKER_JS.contains("91.108."));
