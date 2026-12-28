@@ -255,6 +255,27 @@ impl RawWebSocket {
         secure: bool,
         timeout: Duration,
     ) -> Result<Self, WsConnectError> {
+        Self::connect_with_protocol(
+            connect_host,
+            http_host,
+            path,
+            sni_override,
+            secure,
+            Some("binary"),
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn connect_with_protocol(
+        connect_host: &str,
+        http_host: &str,
+        path: &str,
+        sni_override: Option<&str>,
+        secure: bool,
+        subprotocol: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, WsConnectError> {
         let port = if secure { 443 } else { 80 };
         let res = tokio::time::timeout(timeout, async {
             let tcp = TcpStream::connect((connect_host, port))
@@ -284,6 +305,10 @@ impl RawWebSocket {
             OsRng.fill_bytes(&mut key_raw);
             let ws_key = B64.encode(key_raw);
 
+            let proto_header = match subprotocol {
+                Some(proto) => format!("Sec-WebSocket-Protocol: {proto}\r\n"),
+                None => String::new(),
+            };
             let req = format!(
                 "GET {path} HTTP/1.1\r\n\
                  Host: {http_host}\r\n\
@@ -291,7 +316,7 @@ impl RawWebSocket {
                  Connection: Upgrade\r\n\
                  Sec-WebSocket-Key: {ws_key}\r\n\
                  Sec-WebSocket-Version: 13\r\n\
-                 Sec-WebSocket-Protocol: binary\r\n\
+                 {proto_header}\
                  \r\n"
             );
             stream

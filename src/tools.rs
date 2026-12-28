@@ -50,6 +50,7 @@ const ALLOWED_BYPASS_SERVICES: &[&str] = &[
 enum DiagnosticFixKind {
     EnableTcpTimestamps,
     OpenProxySettings,
+    OpenNetworkSettings,
     StartBfe,
     StopBypassServices(Vec<String>),
 }
@@ -59,6 +60,7 @@ fn parse_diagnostic_fix_action(action: &str) -> Result<DiagnosticFixKind, String
     match trimmed {
         "enable_tcp_timestamps" => Ok(DiagnosticFixKind::EnableTcpTimestamps),
         "open_proxy_settings" => Ok(DiagnosticFixKind::OpenProxySettings),
+        "open_network_settings" => Ok(DiagnosticFixKind::OpenNetworkSettings),
         "start_bfe" => Ok(DiagnosticFixKind::StartBfe),
         _ => {
             if let Some(rest) = trimmed.strip_prefix("stop_bypass_services:") {
@@ -471,6 +473,20 @@ pub fn run_diagnostics(
     DiagnosticsReport {
         items,
         text_report: report,
+    }
+}
+
+pub fn append_diagnostic_items(report: &mut DiagnosticsReport, extra: Vec<DiagnosticItem>) {
+    for item in extra {
+        let tag = match item.status.as_str() {
+            "ok" => "[OK]",
+            "warn" => "[WARN]",
+            _ => "[ERR]",
+        };
+        report
+            .text_report
+            .push_str(&format!("{tag} {}: {}\n", item.title, item.detail));
+        report.items.push(item);
     }
 }
 
@@ -1042,6 +1058,13 @@ pub fn apply_diagnostic_fix(action: &str, is_admin: bool) -> Result<ActionResult
                 message: "Открыты настройки прокси Windows.".to_string(),
             })
         }
+        DiagnosticFixKind::OpenNetworkSettings => {
+            open_windows_network_settings()?;
+            Ok(ActionResult {
+                ok: true,
+                message: "Открыты сетевые настройки Windows (DNS).".to_string(),
+            })
+        }
         DiagnosticFixKind::StartBfe => {
             if !is_admin {
                 return Err("Для запуска службы BFE нужны права администратора.".to_string());
@@ -1157,6 +1180,80 @@ pub fn open_windows_proxy_settings() -> Result<(), String> {
     }
 }
 
+pub fn open_windows_network_settings() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = std::ffi::OsStr::new("ms-settings:network-status")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            let fallback = Command::new("rundll32.exe")
+                .args(["shell32.dll,Control_RunDLL", "ncpa.cpl"])
+                .spawn();
+            if fallback.is_err() {
+                return Err("Не удалось открыть сетевые настройки Windows.".to_string());
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Сетевые настройки доступны только на Windows.".to_string())
+    }
+}
+
+/// Открывает панель Cloudflare в браузере по умолчанию (жёстко фиксированный URL).
+pub fn open_cloudflare_dashboard() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = std::ffi::OsStr::new("https://dash.cloudflare.com/")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err("Не удалось открыть Cloudflare в браузере по умолчанию.".to_string());
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Открытие ссылок поддерживается только на Windows.".to_string())
+    }
+}
+
 /// Открывает разрешённую ссылку GitHub в браузере по умолчанию пользователя (без привязки к Edge).
 pub fn open_github_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
@@ -1247,6 +1344,10 @@ mod tests {
         assert_eq!(
             parse_diagnostic_fix_action("open_proxy_settings").unwrap(),
             DiagnosticFixKind::OpenProxySettings
+        );
+        assert_eq!(
+            parse_diagnostic_fix_action("open_network_settings").unwrap(),
+            DiagnosticFixKind::OpenNetworkSettings
         );
         assert_eq!(
             parse_diagnostic_fix_action("start_bfe").unwrap(),

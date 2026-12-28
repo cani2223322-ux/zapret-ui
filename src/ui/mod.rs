@@ -106,6 +106,8 @@ pub struct ZapretApp {
     pub checking_services: bool,
     services_check_seq: u64,
     pub discord_state: ServiceUiState,
+    pub discord_voice_state: ServiceUiState,
+    pub discord_voice_detail: Option<String>,
     pub youtube_state: ServiceUiState,
     pub autotest: AutotestUiState,
     pub strategy_popup_was_open: bool,
@@ -169,6 +171,7 @@ pub struct ZapretApp {
     pub tg_log_text: String,
     pub tg_status_last_refresh: Instant,
     pub tg_show_qr_modal: bool,
+    pub tg_show_worker_modal: bool,
     pub tg_cached_lan_ip: Option<String>,
     pub tg_qr_cache: Option<(String, usize, Vec<bool>)>,
     pub tg_firewall_busy: bool,
@@ -225,6 +228,8 @@ impl ZapretApp {
             checking_services: false,
             services_check_seq: 0,
             discord_state: ServiceUiState::checking(),
+            discord_voice_state: ServiceUiState::checking(),
+            discord_voice_detail: None,
             youtube_state: ServiceUiState::checking(),
             autotest: AutotestUiState::default(),
             strategy_popup_was_open: false,
@@ -277,6 +282,7 @@ impl ZapretApp {
             tg_log_text: String::new(),
             tg_status_last_refresh: Instant::now(),
             tg_show_qr_modal: false,
+            tg_show_worker_modal: false,
             tg_cached_lan_ip: None,
             tg_qr_cache: None,
             tg_firewall_busy: false,
@@ -432,6 +438,8 @@ impl ZapretApp {
         self.services_check_seq = self.services_check_seq.wrapping_add(1);
         self.checking_services = true;
         self.discord_state = ServiceUiState::checking();
+        self.discord_voice_state = ServiceUiState::checking();
+        self.discord_voice_detail = None;
         self.youtube_state = ServiceUiState::checking();
         self.core.spawn_check_services(self.services_check_seq);
     }
@@ -652,6 +660,24 @@ impl ZapretApp {
                         },
                         latency_ms: res.discord.latency_ms,
                     };
+                    self.discord_voice_state = match res.discord_voice.status.as_str() {
+                        "online" => ServiceUiState {
+                            status: "online".to_string(),
+                            label: "Голос".to_string(),
+                            latency_ms: res.discord_voice.latency_ms,
+                        },
+                        "degraded" => ServiceUiState {
+                            status: "degraded".to_string(),
+                            label: "Голос ~".to_string(),
+                            latency_ms: res.discord_voice.latency_ms,
+                        },
+                        _ => ServiceUiState {
+                            status: "offline".to_string(),
+                            label: "Голос: нет".to_string(),
+                            latency_ms: None,
+                        },
+                    };
+                    self.discord_voice_detail = Some(res.discord_voice.detail);
                     self.youtube_state = ServiceUiState {
                         status: res.youtube.status.clone(),
                         label: if res.youtube.status == "online" {
@@ -1602,6 +1628,7 @@ impl eframe::App for ZapretApp {
 
         tabs::render_about_modal(self, &ctx);
         telegram::render_tg_qr_modal(self, &ctx);
+        telegram::render_tg_worker_modal(self, &ctx);
         self.render_toast(&ctx);
     }
 

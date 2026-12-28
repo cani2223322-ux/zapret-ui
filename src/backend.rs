@@ -1880,11 +1880,19 @@ impl AppCore {
                 .map(|d| core.is_using_bundled_mode(d))
                 .unwrap_or(false);
             let store_path = hash_store_path_from_config(&core.config_path);
-            let res = tokio::task::spawn_blocking(move || {
-                run_diagnostics(dir.as_deref(), is_admin, is_bundled, Some(&store_path))
-            })
-            .await
-            .map_err(|e| format!("Ошибка запуска диагностики: {e}"));
+            let (local_res, dns_item, voice_item) = tokio::join!(
+                tokio::task::spawn_blocking(move || {
+                    run_diagnostics(dir.as_deref(), is_admin, is_bundled, Some(&store_path))
+                }),
+                probe::check_dns_spoofing(),
+                probe::check_discord_voice_diagnostic(),
+            );
+            let res = local_res
+                .map_err(|e| format!("Ошибка запуска диагностики: {e}"))
+                .map(|mut rep| {
+                    crate::tools::append_diagnostic_items(&mut rep, vec![dns_item, voice_item]);
+                    rep
+                });
             core.emit(UiEvent::DiagnosticsReady(res));
         });
     }

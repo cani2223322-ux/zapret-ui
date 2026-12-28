@@ -1161,7 +1161,7 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(
-                    RichText::new("Драйвер WinDivert, прокси, подписи и конфликтный софт")
+                    RichText::new("WinDivert, DNS (DoH), Discord Voice, прокси, подписи и конфликты")
                         .size(11.5)
                         .color(TEXT_SECONDARY),
                 );
@@ -1231,7 +1231,10 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                                     .color(TEXT_PRIMARY),
                                             );
                                             if let Some(ref action) = item.fix_action {
-                                                let needs_admin = action != "open_proxy_settings";
+                                                let needs_admin = !matches!(
+                                                    action.as_str(),
+                                                    "open_proxy_settings" | "open_network_settings"
+                                                );
                                                 let is_fixing = app.fixing_diag_id.as_deref()
                                                     == Some(item.id.as_str());
                                                 let btn_enabled = !app.running_diag

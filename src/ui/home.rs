@@ -204,12 +204,20 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
             ui.add_space(5.0);
 
             let discord_snap = app.discord_state.clone();
+            let discord_voice_snap = app.discord_voice_state.clone();
+            let discord_voice_detail = app.discord_voice_detail.clone();
             let youtube_snap = app.youtube_state.clone();
             ui.columns(2, |cols| {
                 cols[0].spacing_mut().item_spacing.y = 4.0;
-                render_service_card(&mut cols[0], "Discord", true, &discord_snap);
+                render_service_card(
+                    &mut cols[0],
+                    "Discord",
+                    true,
+                    &discord_snap,
+                    Some((&discord_voice_snap, discord_voice_detail.as_deref())),
+                );
                 cols[1].spacing_mut().item_spacing.y = 4.0;
-                render_service_card(&mut cols[1], "YouTube", false, &youtube_snap);
+                render_service_card(&mut cols[1], "YouTube", false, &youtube_snap, None);
             });
 
             ui.add_space(6.0);
@@ -505,7 +513,13 @@ fn build_status_texts(app: &ZapretApp, proc_state: &str) -> (String, String, Opt
     }
 }
 
-fn render_service_card(ui: &mut Ui, name: &str, is_discord: bool, st: &ServiceUiState) {
+fn render_service_card(
+    ui: &mut Ui,
+    name: &str,
+    is_discord: bool,
+    st: &ServiceUiState,
+    voice: Option<(&ServiceUiState, Option<&str>)>,
+) {
     let (border_tint, dot_color, state_color) = match st.status.as_str() {
         "online" => (
             Some(Color32::from_rgba_unmultiplied(16, 185, 129, 70)),
@@ -524,7 +538,49 @@ fn render_service_card(ui: &mut Ui, name: &str, is_discord: bool, st: &ServiceUi
         ui.horizontal(|ui| {
             paint_service_badge(ui, is_discord);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 status_dot(ui, dot_color, 8.0);
+                if let Some((vst, vdetail)) = voice {
+                    let (label, bg, border, fg) = match vst.status.as_str() {
+                        "online" => (
+                            vst.latency_ms
+                                .map(|ms| format!("Голос • {ms} мс"))
+                                .unwrap_or_else(|| "Голос • ОК".to_string()),
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 32),
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 90),
+                            ACCENT_MINT,
+                        ),
+                        "degraded" => (
+                            "Голос • част.".to_string(),
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 30),
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 90),
+                            ACCENT_AMBER,
+                        ),
+                        "offline" => (
+                            "Голос • нет".to_string(),
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 30),
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 90),
+                            ACCENT_ROSE,
+                        ),
+                        _ => (
+                            "Голос...".to_string(),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                            CARD_BORDER,
+                            TEXT_MUTED,
+                        ),
+                    };
+                    let tip = vdetail.unwrap_or("Проверка Discord Gateway WSS и RTC-узлов");
+                    let badge_resp = Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(label).size(9.5).color(fg));
+                        })
+                        .response;
+                    badge_resp.on_hover_text(tip);
+                }
             });
         });
         ui.add_space(4.0);

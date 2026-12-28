@@ -1,13 +1,14 @@
 use crate::tg_proxy::{
     crypto::normalize_secret_hex, detect_lan_ipv4, format_bytes, generate_random_secret_hex,
-    transport::parse_domain_list_strict, TgProxyConfig,
+    transport::{parse_domain_list_strict, CF_WORKER_JS},
+    TgProxyConfig,
 };
 use crate::ui::theme::{
     action_button, glass_card_full, pill_badge, segmented_control, status_dot, toggle_switch,
     BtnKind, ACCENT_ACTIVE_BRIGHT, ACCENT_AMBER, ACCENT_ERROR, ACCENT_MINT, ACCENT_ROSE,
     ACCENT_SKY, CARD_BORDER, INPUT_BG, MODAL_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use crate::ui::ZapretApp;
+use crate::ui::{ActiveTab, ZapretApp};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use std::time::{Duration, Instant};
 
@@ -527,11 +528,33 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                 ui.add_space(6.0);
 
                 // Cloudflare Worker
-                ui.label(
-                    RichText::new("Cloudflare Worker (опционально)")
-                        .size(11.0)
-                        .color(TEXT_SECONDARY),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Cloudflare Worker (опционально)")
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let code_btn = egui::Button::new(
+                            RichText::new("Код Worker").size(10.2).color(ACCENT_SKY),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 22))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(56, 189, 248, 80),
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(0.0, 19.0));
+                        if ui
+                            .add(code_btn)
+                            .on_hover_text("Готовый JS-код и инструкция для деплоя на Cloudflare Workers")
+                            .clicked()
+                        {
+                            app.tg_show_worker_modal = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut app.tg_worker_input)
                         .hint_text("my-worker.workers.dev, через запятую")
@@ -1057,6 +1080,167 @@ pub fn render_tg_qr_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                 if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
                     app.tg_show_qr_modal = false;
                 }
+            });
+        });
+}
+
+pub fn render_tg_worker_modal(app: &mut ZapretApp, ctx: &egui::Context) {
+    if !app.tg_show_worker_modal {
+        return;
+    }
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.tg_show_worker_modal = false;
+        return;
+    }
+
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("tg_worker_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let resp = ui.allocate_response(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 9, 14, 198));
+            if resp.clicked() {
+                app.tg_show_worker_modal = false;
+            }
+        });
+
+    egui::Window::new("Код Cloudflare Worker")
+        .id(egui::Id::unique("tg_worker_modal_window"))
+        .order(egui::Order::Tooltip)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(404.0, 0.0))
+        .frame(
+            Frame::new()
+                .fill(MODAL_BG)
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                ))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Код Cloudflare Worker")
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Личный резервный маршрут для Telegram (бесплатный тариф)")
+                            .size(10.8)
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("×").size(16.0).color(TEXT_SECONDARY))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        app.tg_show_worker_modal = false;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            let box_w = ui.available_width();
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(15, 23, 38, 175))
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_width((box_w - 20.0).max(120.0));
+                    ui.spacing_mut().item_spacing.y = 2.5;
+                    for step in [
+                        "1. Откройте dash.cloudflare.com → Workers & Pages → Create Worker.",
+                        "2. Замените шаблонный код на скрипт ниже и нажмите Deploy.",
+                        "3. Вставьте полученный домен (*.workers.dev) в поле «Cloudflare Worker» и сохраните.",
+                        "4. Если workers.dev блокируется, добавьте пресет «+ CF Worker» во вкладке «Списки».",
+                    ] {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(step).size(10.8).color(TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+
+            ui.add_space(7.0);
+
+            Frame::new()
+                .fill(INPUT_BG)
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width((box_w - 16.0).max(120.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt("tg_worker_code_scroll")
+                        .max_height(190.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(CF_WORKER_JS)
+                                        .monospace()
+                                        .size(9.8)
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .selectable(true),
+                            );
+                        });
+                });
+
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(
+                    "Скрипт разрешает подключение только к официальным IP Telegram DC (149.154.*, 91.105.192.*, 91.108.*).",
+                )
+                .size(9.9)
+                .color(TEXT_MUTED),
+            );
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if action_button(ui, "Копировать код", BtnKind::Accent, true).clicked() {
+                    ui.ctx().copy_text(CF_WORKER_JS.to_string());
+                    app.show_toast("Код Cloudflare Worker скопирован", false);
+                }
+                if action_button(ui, "Cloudflare", BtnKind::Normal, true)
+                    .on_hover_text("Открыть dash.cloudflare.com в браузере по умолчанию")
+                    .clicked()
+                {
+                    if let Err(err) = crate::tools::open_cloudflare_dashboard() {
+                        app.show_toast(err, true);
+                    }
+                }
+                if action_button(ui, "К спискам", BtnKind::Normal, true)
+                    .on_hover_text("Перейти во вкладку «Списки» для добавления пресета CF Worker")
+                    .clicked()
+                {
+                    app.tg_show_worker_modal = false;
+                    app.switch_tab(ActiveTab::Lists);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
+                        app.tg_show_worker_modal = false;
+                    }
+                });
             });
         });
 }
