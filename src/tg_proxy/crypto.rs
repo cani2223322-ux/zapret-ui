@@ -44,13 +44,26 @@ pub struct ParsedHandshake {
 
 impl ParsedHandshake {
     pub fn dc_idx(&self) -> i16 {
-        let base = self.dc as i16;
+        let base = if self.is_test_dc {
+            (self.dc + 10000) as i16
+        } else {
+            self.dc as i16
+        };
         if self.is_media {
             -base
         } else {
             base
         }
     }
+}
+
+pub fn normalize_secret_hex(secret_hex: &str) -> Result<String, String> {
+    let bytes = decode_secret_hex(secret_hex)?;
+    let mut s = String::with_capacity(32);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    Ok(s)
 }
 
 pub fn decode_secret_hex(secret_hex: &str) -> Result<[u8; 16], String> {
@@ -522,6 +535,7 @@ mod tests {
             assert_eq!(parsed.dc, exp_dc);
             assert_eq!(parsed.is_media, exp_media);
             assert_eq!(parsed.is_test_dc, exp_test);
+            assert_eq!(parsed.dc_idx(), dc_idx);
             assert_eq!(parsed.proto_tag, tag);
 
             let relay = generate_relay_init(parsed.proto_tag, parsed.dc_idx());
@@ -618,5 +632,24 @@ mod tests {
         padded_pkt[16..20].copy_from_slice(&8u32.to_le_bytes());
         let stripped = strip_secure_padding(padded_pkt, PROTO_TAG_SECURE).unwrap();
         assert_eq!(stripped.len(), 28);
+    }
+
+    #[test]
+    fn normalizes_dd_prefixed_and_uppercase_secret() {
+        let expected = "0102030405060708090a0b0c0d0e0f10";
+        assert_eq!(
+            normalize_secret_hex("dd0102030405060708090a0b0c0d0e0f10").unwrap(),
+            expected
+        );
+        assert_eq!(
+            normalize_secret_hex("  DD0102030405060708090A0B0C0D0E0F10  ").unwrap(),
+            expected
+        );
+        assert_eq!(
+            normalize_secret_hex("0102030405060708090A0B0C0D0E0F10").unwrap(),
+            expected
+        );
+        assert!(normalize_secret_hex("short").is_err());
+        assert!(normalize_secret_hex("zz02030405060708090a0b0c0d0e0f10").is_err());
     }
 }

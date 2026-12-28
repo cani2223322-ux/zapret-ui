@@ -1,5 +1,6 @@
 use crate::tg_proxy::{
-    format_bytes, generate_random_secret_hex, transport::normalize_domain_list, TgProxyConfig,
+    crypto::normalize_secret_hex, format_bytes, generate_random_secret_hex,
+    transport::normalize_domain_list, TgProxyConfig,
 };
 use crate::ui::theme::{
     action_button, glass_card_full, pill_badge, segmented_control, toggle_switch, BtnKind,
@@ -240,14 +241,14 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         ui.label(RichText::new("Порт").size(11.0).color(TEXT_SECONDARY));
                         ui.add(
                             egui::TextEdit::singleline(&mut app.tg_port_input)
-                                .desired_width(68.0)
+                                .desired_width(64.0)
                                 .margin(Margin::symmetric(8, 5)),
                         );
                     });
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Secret (32 hex)").size(11.0).color(TEXT_SECONDARY));
                         ui.horizontal(|ui| {
-                            let sec_w = (ui.available_width() - 68.0).max(110.0);
+                            let sec_w = (ui.available_width() - 88.0).max(100.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.tg_secret_input)
                                     .font(egui::FontId::monospace(10.5))
@@ -279,35 +280,43 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                 ) {
                     app.tg_dc_mode = next_mode.to_string();
                 }
-                ui.label(
-                    RichText::new(
-                        "Если не грузятся фото/видео без Premium — выберите «Только DC 4».",
-                    )
-                    .size(10.4)
-                    .color(TEXT_MUTED),
-                );
+                if app.tg_dc_mode == "custom" {
+                    ui.label(
+                        RichText::new(
+                            "Активны пользовательские DC-редиректы из config.json (выберите режим выше, чтобы заменить).",
+                        )
+                        .size(10.4)
+                        .color(ACCENT_AMBER),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Если не грузятся фото/видео без Premium — выберите «Только DC 4».",
+                        )
+                        .size(10.4)
+                        .color(TEXT_MUTED),
+                    );
+                }
 
                 ui.add_space(6.0);
 
                 // CF Proxy и HTTP/2 медиа
-                ui.horizontal(|ui| {
-                    ui.columns(2, |cols| {
-                        cols[0].horizontal(|ui| {
-                            toggle_switch(ui, &mut app.tg_cf_proxy, true);
-                            ui.label(RichText::new("CF Proxy").size(11.5).color(TEXT_PRIMARY));
-                        });
-                        cols[1].horizontal(|ui| {
-                            toggle_switch(ui, &mut app.tg_h2_media, app.tg_cf_proxy);
-                            ui.label(
-                                RichText::new("HTTP/2 медиа")
-                                    .size(11.5)
-                                    .color(if app.tg_cf_proxy {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                            );
-                        });
+                ui.columns(2, |cols| {
+                    cols[0].horizontal(|ui| {
+                        toggle_switch(ui, &mut app.tg_cf_proxy, true);
+                        ui.label(RichText::new("CF Proxy").size(11.5).color(TEXT_PRIMARY));
+                    });
+                    cols[1].horizontal(|ui| {
+                        toggle_switch(ui, &mut app.tg_h2_media, app.tg_cf_proxy);
+                        ui.label(
+                            RichText::new("HTTP/2 медиа")
+                                .size(11.5)
+                                .color(if app.tg_cf_proxy {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        );
                     });
                 });
 
@@ -355,6 +364,7 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                     };
                     ui.label(RichText::new(hint).size(10.6).color(TEXT_MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         if action_button(
                             ui,
                             "Сохранить",
@@ -370,6 +380,20 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 }
                                 Err(err) => app.show_toast(err, true),
                             }
+                        }
+                        if dirty
+                            && action_button(ui, "Сбросить", BtnKind::Normal, !app.tg_proxy_busy)
+                                .clicked()
+                        {
+                            let cfg = app.tg_proxy_config.clone();
+                            app.tg_auto_start = cfg.auto_start;
+                            app.tg_port_input = cfg.port.to_string();
+                            app.tg_secret_input = cfg.secret;
+                            app.tg_dc_mode = dc_mode_from_redirects(&cfg.dc_redirects).to_string();
+                            app.tg_cf_proxy = cfg.enable_cf_proxy;
+                            app.tg_h2_media = cfg.enable_h2_media;
+                            app.tg_worker_input = cfg.cf_worker_domains.join(", ");
+                            app.tg_user_domains_input = cfg.cf_user_domains.join(", ");
                         }
                     });
                 });
@@ -489,17 +513,24 @@ fn stat_cell(ui: &mut Ui, title: &str, value: &str, color: Color32) {
 }
 
 pub fn dc_mode_from_redirects(redirects: &[String]) -> &'static str {
-    let has_2 = redirects.iter().any(|s| s.trim().starts_with("2:"));
-    let has_4 = redirects.iter().any(|s| s.trim().starts_with("4:"));
-    if has_2 && has_4 {
-        "auto"
-    } else if has_4 {
-        "dc4"
-    } else if redirects.is_empty() {
-        "none"
-    } else {
-        "auto"
+    let norm: Vec<String> = redirects
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if norm.is_empty() {
+        return "none";
     }
+    if norm.len() == 1 && norm[0] == "4:149.154.167.220" {
+        return "dc4";
+    }
+    if norm.len() == 2
+        && norm.iter().any(|s| s == "2:149.154.167.220")
+        && norm.iter().any(|s| s == "4:149.154.167.220")
+    {
+        return "auto";
+    }
+    "custom"
 }
 
 pub fn redirects_from_dc_mode(mode: &str) -> Vec<String> {
@@ -519,14 +550,19 @@ fn build_config_from_ui(app: &ZapretApp) -> Result<TgProxyConfig, String> {
         .trim()
         .parse()
         .map_err(|_| "Порт должен быть числом от 1024 до 65535.".to_string())?;
-    let secret = app.tg_secret_input.trim().to_lowercase();
+    let secret = normalize_secret_hex(&app.tg_secret_input)?;
+    let dc_redirects = if app.tg_dc_mode == "custom" {
+        app.tg_proxy_config.dc_redirects.clone()
+    } else {
+        redirects_from_dc_mode(&app.tg_dc_mode)
+    };
     let worker_domains = normalize_domain_list(&[app.tg_worker_input.clone()]);
     let user_domains = normalize_domain_list(&[app.tg_user_domains_input.clone()]);
     let cfg = TgProxyConfig {
         port,
         secret,
         auto_start: app.tg_auto_start,
-        dc_redirects: redirects_from_dc_mode(&app.tg_dc_mode),
+        dc_redirects,
         enable_cf_proxy: app.tg_cf_proxy,
         enable_h2_media: app.tg_h2_media,
         cf_user_domains: user_domains,

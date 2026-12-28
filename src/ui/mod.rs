@@ -315,8 +315,12 @@ impl ZapretApp {
 
     pub fn is_tg_form_dirty(&self) -> bool {
         let port_changed = self.tg_port_input.trim() != self.tg_proxy_config.port.to_string();
-        let secret_changed =
-            !self.tg_secret_input.trim().eq_ignore_ascii_case(&self.tg_proxy_config.secret);
+        let raw_secret = self.tg_secret_input.trim().to_lowercase();
+        let norm_secret = raw_secret
+            .strip_prefix("dd")
+            .filter(|s| s.len() == 32)
+            .unwrap_or(&raw_secret);
+        let secret_changed = !norm_secret.eq_ignore_ascii_case(&self.tg_proxy_config.secret);
         let auto_changed = self.tg_auto_start != self.tg_proxy_config.auto_start;
         let dc_changed =
             self.tg_dc_mode != telegram::dc_mode_from_redirects(&self.tg_proxy_config.dc_redirects);
@@ -1003,6 +1007,7 @@ impl ZapretApp {
                     match res {
                         Ok((cfg, status)) => {
                             let was_running = status.state == "running";
+                            let err_msg = status.error.clone();
                             self.tg_auto_start = cfg.auto_start;
                             self.tg_port_input = cfg.port.to_string();
                             self.tg_secret_input = cfg.secret.clone();
@@ -1018,17 +1023,24 @@ impl ZapretApp {
                             if self.tg_log_expanded {
                                 self.tg_log_text = self.core.tg_proxy_logs_snapshot();
                             }
-                            self.show_toast(
-                                if was_running {
-                                    "Настройки TG Proxy сохранены (перезапущен)"
-                                } else {
-                                    "Настройки TG Proxy сохранены"
-                                },
-                                false,
-                            );
+                            if let Some(err) = err_msg {
+                                self.show_toast(err, true);
+                            } else {
+                                self.show_toast(
+                                    if was_running {
+                                        "Настройки TG Proxy сохранены (перезапущен)"
+                                    } else {
+                                        "Настройки TG Proxy сохранены"
+                                    },
+                                    false,
+                                );
+                            }
                         }
                         Err(err) => self.show_toast(err, true),
                     }
+                }
+                UiEvent::Toast { message, is_error } => {
+                    self.show_toast(message, is_error);
                 }
                 UiEvent::RequestShowWindow => {
                     self.core.wake_window_show();
@@ -1327,10 +1339,12 @@ impl ZapretApp {
             None
         };
 
-        let tg_badge = if self.tg_proxy_status.state == "running" {
-            Some(ACCENT_ACTIVE_BRIGHT)
-        } else if self.tg_proxy_status.state == "error" {
+        let tg_badge = if self.tg_proxy_status.state == "error" {
             Some(ACCENT_ERROR)
+        } else if self.is_tg_form_dirty() {
+            Some(ACCENT_WARN)
+        } else if self.tg_proxy_status.state == "running" {
+            Some(ACCENT_ACTIVE_BRIGHT)
         } else {
             None
         };

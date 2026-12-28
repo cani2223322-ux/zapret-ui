@@ -139,6 +139,10 @@ pub enum UiEvent {
     AutostartUpdated(Result<bool, String>),
     TgProxyChanged(TgProxyStatus),
     TgProxyConfigSaved(Result<(TgProxyConfig, TgProxyStatus), String>),
+    Toast {
+        message: String,
+        is_error: bool,
+    },
     RequestShowWindow,
     RequestExit,
 }
@@ -181,13 +185,16 @@ impl AppCore {
 
         let (ui_tx, ui_rx) = mpsc::channel();
 
+        let tg_proxy = Arc::new(TgProxyManager::default());
+        tg_proxy.sync_stopped_config(loaded.tg_proxy.port, &loaded.tg_proxy.secret);
+
         let core = Arc::new(Self {
             rt,
             config_path,
             bundled_dir,
             config: Arc::new(Mutex::new(loaded)),
             process: Arc::new(Mutex::new(ProcessManager::default())),
-            tg_proxy: Arc::new(TgProxyManager::default()),
+            tg_proxy,
             autotest: AutotestController::default(),
             force_exit: AtomicBool::new(false),
             window_visible: Arc::new(AtomicBool::new(true)),
@@ -216,6 +223,13 @@ impl AppCore {
         if let Some(ctx) = self.egui_ctx.get() {
             ctx.request_repaint();
         }
+    }
+
+    pub fn emit_toast(&self, message: impl Into<String>, is_error: bool) {
+        self.emit(UiEvent::Toast {
+            message: message.into(),
+            is_error,
+        });
     }
 
     pub fn wake_window_show(&self) {
@@ -440,10 +454,9 @@ impl AppCore {
             let status = if core.tg_proxy.is_running() {
                 core.tg_proxy.start_async(next_cfg.clone()).await
             } else {
-                let mut st = core.tg_proxy.status();
-                st.port = next_cfg.port;
-                st.link = build_tg_proxy_link(next_cfg.port, &next_cfg.secret);
-                st
+                core.tg_proxy
+                    .sync_stopped_config(next_cfg.port, &next_cfg.secret);
+                core.tg_proxy.status()
             };
             core.sync_tray();
             core.emit(UiEvent::TgProxyConfigSaved(Ok((next_cfg, status))));

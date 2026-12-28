@@ -124,3 +124,17 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**32/32**, добавлены 6 новых тестов `tg_proxy`), `dumpbin /DEPENDENTS` (только системные DLL Windows, 0 `WebView2`/`msedge`/`VCRUNTIME140.dll`), сборка NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.18 MiB**). Скриншоты не переснимались, т.к. у пользователя запущен `zapret-ui.exe` (PID `29816`).
 - Осталось / next steps:
   - Визуально проверить 5 вкладок и новую вкладку «Telegram» после закрытия запущенного `zapret-ui.exe`, протестировать живое подключение Telegram Desktop (`tg://proxy`), и по команде пользователя выпустить релиз (например, `v0.7.0`).
+
+## 2026-12-28 — Аудит и исправление багов Telegram Proxy, трея и UI
+- Сделано:
+  - Проведён аудит всего кода после `v0.6.0` (Telegram Proxy, backend, трей, UI) и проверены протокол `Flowseal/tg-ws-proxy` и реальный TLS-сертификат `149.154.167.220:443`.
+  - Исправлено 13 багов:
+    - `src/tg_proxy/crypto.rs`: `dc_idx()` для тестовых DC (`dc + 10000`), добавлен `normalize_secret_hex()`.
+    - `src/tg_proxy/ws.rs`: `FrontingCertVerifier` fallback на `web.telegram.org` для `*.telegram.org`, явная ошибка при > 8 КБ заголовках, `RawWebSocket::is_alive()`.
+    - `src/tg_proxy/transport.rs`: `wait_for_stop`, cache-buster и дедупликация CF-доменов, `WsPool` (`in_flight` дедуп, проверка живости, graceful close при `clear()`), `CfConnector` (единый `h2_client`, cooldown, plain HTTP fallback при RST на TLS), `try_bridge_cf_h2` (`tokio::join!`, обработка ошибок upstream, MTProto-фрейминг ошибок через `encode_mtproto_reply`), `bridge_ws_reencrypt` (отправка `OP_CLOSE` с кодом пира), `bridge_tcp_reencrypt` (отмена по `stop_rx`).
+    - `src/tg_proxy/mod.rs`: `ensure_secret()` сохраняет `dd<32hex>` и uppercase, изолированный `Arc<TgProxyStats>` на запуск, `ActiveConnGuard` с `try_update` + `saturating_sub`, сквозной `stop_rx` в `handle_client`, `sync_stopped_config()`.
+    - `src/backend.rs`, `src/lib.rs`: `UiEvent::Toast` + `emit_toast()` для ошибок `TrayAction::OpenTgProxyLink`, синхронизация порта/ссылки в остановленном состоянии.
+    - `src/ui/telegram.rs`, `src/ui/mod.rs`: фикс ширины строки Secret + «Новый», кнопка «Сбросить», жёлтый бейдж `dirty` на вкладке «Telegram», сохранение `custom` DC-редиректов, вывод реальной ошибки при перезапуске после сохранения конфига.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**38/38** за 0.73 с, +6 новых тестов), пересобран NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.2 MiB**), `dumpbin /DEPENDENTS` — только системные DLL Windows. Обновлён `CHANGELOG.md` (`## Не выпущено`).
+- Осталось / next steps:
+  - Визуально проверить 5 вкладок и вкладку «Telegram» после закрытия запущенного `zapret-ui.exe`, протестировать живое подключение Telegram Desktop (`tg://proxy`), и по команде пользователя выпустить релиз (например, `v0.7.0`).

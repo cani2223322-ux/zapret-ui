@@ -125,7 +125,7 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
                     TrayAction::OpenTgProxyLink => {
                         if let Err(err) = core_for_tray.open_tg_proxy_in_telegram() {
                             core_for_tray.wake_window_show();
-                            let _ = err;
+                            core_for_tray.emit_toast(err, true);
                         }
                     }
                     TrayAction::Exit => {

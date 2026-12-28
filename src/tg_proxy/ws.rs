@@ -47,6 +47,7 @@ impl std::error::Error for WsHandshakeError {}
 struct FrontingCertVerifier {
     inner: Arc<WebPkiServerVerifier>,
     expected_name: ServerName<'static>,
+    fallback_name: Option<ServerName<'static>>,
 }
 
 impl ServerCertVerifier for FrontingCertVerifier {
@@ -58,8 +59,29 @@ impl ServerCertVerifier for FrontingCertVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.inner
-            .verify_server_cert(end_entity, intermediates, &self.expected_name, ocsp_response, now)
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.expected_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(v) => Ok(v),
+            Err(
+                err @ rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForName
+                        | rustls::CertificateError::NotValidForNameContext { .. },
+                ),
+            ) => {
+                if let Some(ref fb) = self.fallback_name {
+                    self.inner
+                        .verify_server_cert(end_entity, intermediates, fb, ocsp_response, now)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn verify_tls12_signature(
@@ -117,9 +139,17 @@ fn fronting_tls_config(expected_domain: &str) -> Result<Arc<ClientConfig>, Strin
     let inner = WebPkiServerVerifier::builder_with_provider(root_cert_store(), Arc::clone(&provider))
         .build()
         .map_err(|e| format!("Ошибка инициализации WebPkiServerVerifier: {e}"))?;
+    let fallback_name = if expected_domain.to_ascii_lowercase().ends_with(".telegram.org") {
+        ServerName::try_from("web.telegram.org".to_string())
+            .ok()
+            .map(|n| n.to_owned())
+    } else {
+        None
+    };
     let verifier = Arc::new(FrontingCertVerifier {
         inner,
         expected_name,
+        fallback_name,
     });
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -133,6 +163,15 @@ fn fronting_tls_config(expected_domain: &str) -> Result<Arc<ClientConfig>, Strin
 pub enum WsStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl WsStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            WsStream::Plain(s) => s,
+            WsStream::Tls(s) => s.get_ref().0,
+        }
+    }
 }
 
 impl AsyncRead for WsStream {
@@ -266,6 +305,7 @@ impl RawWebSocket {
 
             let mut resp_bytes = Vec::with_capacity(512);
             let mut single = [0u8; 1];
+            let mut found_end = false;
             while resp_bytes.len() < 8192 {
                 let n = stream
                     .read(&mut single)
@@ -279,8 +319,15 @@ impl RawWebSocket {
                 }
                 resp_bytes.push(single[0]);
                 if resp_bytes.ends_with(b"\r\n\r\n") || resp_bytes.ends_with(b"\n\n") {
+                    found_end = true;
                     break;
                 }
+            }
+            if !found_end {
+                return Err(WsConnectError::Handshake(WsHandshakeError {
+                    status_code: 0,
+                    status_line: "слишком длинные HTTP-заголовки ответа".to_string(),
+                }));
             }
 
             let resp_text = String::from_utf8_lossy(&resp_bytes);
@@ -304,6 +351,19 @@ impl RawWebSocket {
         match res {
             Ok(inner) => inner,
             Err(_) => Err(WsConnectError::Timeout),
+        }
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        let tcp = self.stream.tcp_ref();
+        let mut probe = [0u8; 1];
+        tokio::select! {
+            biased;
+            res = tcp.peek(&mut probe) => match res {
+                Ok(0) | Err(_) => false,
+                Ok(_) => true, // напр. TLS 1.3 NewSessionTicket в буфере; соединение живо
+            },
+            _ = std::future::ready(()) => true,
         }
     }
 
@@ -562,5 +622,23 @@ mod tests {
             assert!(fin);
             assert_eq!(decoded, payload);
         }
+    }
+
+    #[tokio::test]
+    async fn raw_websocket_is_alive_detects_peer_close() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let server = accept_task.await.unwrap();
+
+        let ws = RawWebSocket {
+            stream: WsStream::Plain(client),
+        };
+        assert!(ws.is_alive().await);
+
+        drop(server);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ws.is_alive().await);
     }
 }

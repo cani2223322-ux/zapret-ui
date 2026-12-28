@@ -16,7 +16,19 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
+
+/// Ожидает сигнала остановки сервера (`*stop_rx == true`) или закрытия канала.
+pub async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    while stop_rx.changed().await.is_ok() {
+        if *stop_rx.borrow() {
+            return;
+        }
+    }
+}
 
 const WS_PATH: &str = "/apiws";
 const WS_PATH_TEST: &str = "/apiws_test";
@@ -263,8 +275,9 @@ pub async fn fetch_remote_cfproxy_domains() -> Option<Vec<String>> {
         .user_agent(concat!("ZapretUI/", env!("CARGO_PKG_VERSION")))
         .build()
         .ok()?;
+    let url = format!("{CFPROXY_DOMAINS_URL}?{:08x}", OsRng.next_u32());
     let text = client
-        .get(CFPROXY_DOMAINS_URL)
+        .get(&url)
         .send()
         .await
         .ok()?
@@ -273,13 +286,17 @@ pub async fn fetch_remote_cfproxy_domains() -> Option<Vec<String>> {
         .text()
         .await
         .ok()?;
-    let decoded: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(decode_cfproxy_domain)
-        .filter(|d| is_valid_domain(d))
-        .collect();
+    let mut decoded = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let d = decode_cfproxy_domain(trimmed);
+        if is_valid_domain(&d) && !decoded.contains(&d) {
+            decoded.push(d);
+        }
+    }
     if decoded.len() >= 3 {
         Some(decoded)
     } else {
@@ -290,13 +307,32 @@ pub async fn fetch_remote_cfproxy_domains() -> Option<Vec<String>> {
 /// Пул предпрогретых прямых WebSocket-соединений к Telegram DC.
 pub struct WsPool {
     idle: Mutex<HashMap<(u16, bool, bool), VecDeque<(RawWebSocket, Instant)>>>,
+    in_flight: Arc<Mutex<HashMap<(u16, bool, bool), usize>>>,
     try_fronting_first: AtomicBool,
+}
+
+struct InFlightGuard {
+    map: Arc<Mutex<HashMap<(u16, bool, bool), usize>>>,
+    key: (u16, bool, bool),
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
 }
 
 impl Default for WsPool {
     fn default() -> Self {
         Self {
             idle: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             try_fronting_first: AtomicBool::new(false),
         }
     }
@@ -304,9 +340,20 @@ impl Default for WsPool {
 
 impl WsPool {
     pub fn clear(&self) {
-        let mut map = self.idle.lock().unwrap();
-        map.clear();
-        self.try_fronting_first.store(false, Ordering::Relaxed);
+        let drained: Vec<RawWebSocket> = {
+            let mut map = self.idle.lock().unwrap();
+            let list = map
+                .drain()
+                .flat_map(|(_, q)| q.into_iter().map(|(ws, _)| ws))
+                .collect();
+            self.try_fronting_first.store(false, Ordering::Relaxed);
+            list
+        };
+        for ws in drained {
+            tokio::spawn(async move {
+                ws.close().await;
+            });
+        }
     }
 
     pub async fn get(
@@ -315,10 +362,17 @@ impl WsPool {
         is_media: bool,
         is_test_dc: bool,
         dc_redirects: &HashMap<u16, String>,
+        stop_rx: watch::Receiver<bool>,
     ) -> Option<RawWebSocket> {
+        if *stop_rx.borrow() {
+            return None;
+        }
         let target_ip = dc_redirects.get(&dc)?.clone();
         let key = (dc, is_media, is_test_dc);
         loop {
+            if *stop_rx.borrow() {
+                return None;
+            }
             let candidate = {
                 let mut map = self.idle.lock().unwrap();
                 map.get_mut(&key).and_then(|q| q.pop_front())
@@ -326,11 +380,18 @@ impl WsPool {
             let Some((ws, created)) = candidate else {
                 break;
             };
-            if created.elapsed() < WS_POOL_MAX_AGE {
+            if *stop_rx.borrow() {
+                ws.close().await;
+                return None;
+            }
+            if created.elapsed() < WS_POOL_MAX_AGE && ws.is_alive().await {
                 let pool_bg = Arc::clone(self);
                 let ip_bg = target_ip.clone();
+                let stop_bg = stop_rx.clone();
                 tokio::spawn(async move {
-                    pool_bg.refill_one(dc, is_media, is_test_dc, ip_bg).await;
+                    pool_bg
+                        .refill_one(dc, is_media, is_test_dc, ip_bg, stop_bg)
+                        .await;
                 });
                 return Some(ws);
             }
@@ -339,47 +400,99 @@ impl WsPool {
             });
         }
 
+        if *stop_rx.borrow() {
+            return None;
+        }
         // Если в пуле пусто — открываем напрямую и параллельно ставим прогрев в фон.
         let ws = self.connect_one(dc, is_media, is_test_dc, &target_ip).await;
-        if ws.is_some() {
+        if let Some(socket) = ws {
+            if *stop_rx.borrow() {
+                socket.close().await;
+                return None;
+            }
             let pool_bg = Arc::clone(self);
             let ip_bg = target_ip;
+            let stop_bg = stop_rx;
             tokio::spawn(async move {
-                pool_bg.refill_one(dc, is_media, is_test_dc, ip_bg).await;
+                pool_bg
+                    .refill_one(dc, is_media, is_test_dc, ip_bg, stop_bg)
+                    .await;
             });
+            return Some(socket);
         }
-        ws
+        None
     }
 
-    pub async fn warmup(self: &Arc<Self>, dc_redirects: &HashMap<u16, String>) {
+    pub async fn warmup(
+        self: &Arc<Self>,
+        dc_redirects: &HashMap<u16, String>,
+        stop_rx: watch::Receiver<bool>,
+    ) {
+        if *stop_rx.borrow() {
+            return;
+        }
         for (&dc, ip) in dc_redirects {
             for is_media in [false, true] {
                 let pool = Arc::clone(self);
                 let ip_clone = ip.clone();
+                let stop_clone = stop_rx.clone();
                 tokio::spawn(async move {
-                    pool.refill_one(dc, is_media, false, ip_clone).await;
+                    pool.refill_one(dc, is_media, false, ip_clone, stop_clone)
+                        .await;
                 });
             }
         }
     }
 
-    async fn refill_one(&self, dc: u16, is_media: bool, is_test_dc: bool, target_ip: String) {
+    async fn refill_one(
+        &self,
+        dc: u16,
+        is_media: bool,
+        is_test_dc: bool,
+        target_ip: String,
+        stop_rx: watch::Receiver<bool>,
+    ) {
+        if *stop_rx.borrow() {
+            return;
+        }
         let key = (dc, is_media, is_test_dc);
-        {
-            let map = self.idle.lock().unwrap();
-            if map
+        let _guard = {
+            let idle_len = self
+                .idle
+                .lock()
+                .unwrap()
                 .get(&key)
-                .map(|q| q.len() >= WS_POOL_MAX_PER_BUCKET)
-                .unwrap_or(false)
-            {
+                .map(VecDeque::len)
+                .unwrap_or(0);
+            let mut inflight = self.in_flight.lock().unwrap();
+            let inflight_len = inflight.get(&key).copied().unwrap_or(0);
+            if idle_len + inflight_len >= WS_POOL_MAX_PER_BUCKET {
                 return;
             }
-        }
+            *inflight.entry(key).or_insert(0) += 1;
+            InFlightGuard {
+                map: Arc::clone(&self.in_flight),
+                key,
+            }
+        };
+
         if let Some(ws) = self.connect_one(dc, is_media, is_test_dc, &target_ip).await {
-            let mut map = self.idle.lock().unwrap();
-            let q = map.entry(key).or_default();
-            if q.len() < WS_POOL_MAX_PER_BUCKET {
-                q.push_back((ws, Instant::now()));
+            if *stop_rx.borrow() {
+                ws.close().await;
+                return;
+            }
+            let overflow_ws = {
+                let mut map = self.idle.lock().unwrap();
+                let q = map.entry(key).or_default();
+                if q.len() < WS_POOL_MAX_PER_BUCKET {
+                    q.push_back((ws, Instant::now()));
+                    None
+                } else {
+                    Some(ws)
+                }
+            };
+            if let Some(extra) = overflow_ws {
+                extra.close().await;
             }
         }
     }
@@ -420,17 +533,26 @@ impl WsPool {
     }
 }
 
-/// Управление таймаутами/выбором TLS vs HTTP для CF Proxy WebSocket.
+/// Управление таймаутами/выбором TLS vs HTTP для CF Proxy WebSocket и общим HTTP/2-клиентом.
 pub struct CfConnector {
     cooldowns: Mutex<HashMap<(String, bool), Instant>>,
+    h2_failed_until: Mutex<HashMap<String, Instant>>,
+    h2_client: reqwest::Client,
     tls_ok: AtomicU64,
     no_tls_ok: AtomicU64,
 }
 
 impl Default for CfConnector {
     fn default() -> Self {
+        let h2_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(65))
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .expect("failed to build shared HTTP/2 client");
         Self {
             cooldowns: Mutex::new(HashMap::new()),
+            h2_failed_until: Mutex::new(HashMap::new()),
+            h2_client,
             tls_ok: AtomicU64::new(0),
             no_tls_ok: AtomicU64::new(0),
         }
@@ -440,8 +562,38 @@ impl Default for CfConnector {
 impl CfConnector {
     pub fn reset(&self) {
         self.cooldowns.lock().unwrap().clear();
+        self.h2_failed_until.lock().unwrap().clear();
         self.tls_ok.store(0, Ordering::Relaxed);
         self.no_tls_ok.store(0, Ordering::Relaxed);
+    }
+
+    pub fn h2_client(&self) -> &reqwest::Client {
+        &self.h2_client
+    }
+
+    pub fn is_tls_in_cooldown(&self, base_domain: &str) -> bool {
+        let map = self.cooldowns.lock().unwrap();
+        map.get(&(base_domain.to_string(), true))
+            .map(|&until| Instant::now() < until)
+            .unwrap_or(false)
+    }
+
+    pub fn is_h2_in_cooldown(&self, host: &str) -> bool {
+        let mut map = self.h2_failed_until.lock().unwrap();
+        if let Some(&until) = map.get(host) {
+            if Instant::now() < until {
+                return true;
+            }
+            map.remove(host);
+        }
+        false
+    }
+
+    pub fn mark_h2_failed(&self, host: &str) {
+        let now = Instant::now();
+        let mut map = self.h2_failed_until.lock().unwrap();
+        map.retain(|_, &mut until| until > now);
+        map.insert(host.to_string(), now + CF_TIMEOUT_COOLDOWN);
     }
 
     pub fn prefers_tls(&self) -> bool {
@@ -510,7 +662,7 @@ impl CfConnector {
                     }
                 }
                 Err(_) => {
-                    if single {
+                    if single && !use_tls {
                         break;
                     }
                 }
@@ -587,6 +739,12 @@ impl TcpBackoff {
     }
 }
 
+enum H2Reply {
+    Data(Vec<u8>),
+    TransportError(i32),
+    FatalUpstream,
+}
+
 /// HTTP/2 мост для загрузки медиа через Cloudflare Proxy (`/api`).
 /// Возвращает `Ok(true)`, если соединение было обслужено через H2, иначе `Ok(false)` для fallback.
 #[allow(clippy::too_many_arguments)]
@@ -596,37 +754,49 @@ pub async fn try_bridge_cf_h2(
     dc: u16,
     proto_tag: [u8; 4],
     ctx: &mut CryptoCtx,
+    cf_conn: &Arc<CfConnector>,
     balancer: &DcBalancer,
     stats: &Arc<TgProxyStats>,
     log_fn: &(dyn Fn(String) + Send + Sync),
+    mut stop_rx: watch::Receiver<bool>,
 ) -> Result<bool, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(65))
-        .connect_timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("H2 client: {e}"))?;
+    if default_dc_ip(dc, false).is_none() || *stop_rx.borrow() {
+        return Ok(false);
+    }
 
+    let client = cf_conn.h2_client().clone();
     let candidates = balancer.candidates_for_dc(dc);
-    let mut selected_host: Option<(String, String)> = None;
+    let mut selected_host: Option<(String, String, String)> = None;
     for base in candidates.into_iter().take(4) {
-        let host = format!("kws{dc}.{base}");
-        let url = format!("https://{host}/api");
-        let Ok(resp) = tokio::time::timeout(Duration::from_secs(4), client.head(&url).send()).await
-        else {
+        if *stop_rx.borrow() {
+            return Ok(false);
+        }
+        if cf_conn.is_tls_in_cooldown(&base) {
             continue;
+        }
+        let host = format!("kws{dc}.{base}");
+        if cf_conn.is_h2_in_cooldown(&host) {
+            continue;
+        }
+        let url = format!("https://{host}/api");
+        let resp = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut stop_rx) => return Ok(false),
+            res = tokio::time::timeout(Duration::from_secs(4), client.head(&url).send()) => res,
         };
-        if let Ok(r) = resp {
+        if let Ok(Ok(r)) = resp {
             let code = r.status().as_u16();
             if r.version() == reqwest::Version::HTTP_2
                 && ((200..300).contains(&code) || code == 405 || code == 501)
             {
-                selected_host = Some((base, url));
+                selected_host = Some((base, host, url));
                 break;
             }
         }
+        cf_conn.mark_h2_failed(&host);
     }
 
-    let Some((base_domain, api_url)) = selected_host else {
+    let Some((base_domain, host, api_url)) = selected_host else {
         return Ok(false);
     };
 
@@ -634,53 +804,80 @@ pub async fn try_bridge_cf_h2(
     stats.cf_connections.fetch_add(1, Ordering::Relaxed);
     log_fn(format!("DC{dc}m -> CF HTTP/2 ({base_domain})"));
 
-    let (tx_reply, mut rx_reply) = mpsc::channel::<Result<Vec<u8>, i32>>(16);
+    let (tx_reply, mut rx_reply) = mpsc::channel::<H2Reply>(16);
+    let (cancel_tx, mut cancel_rx_up) = watch::channel(false);
     let sem = Arc::new(Semaphore::new(8));
-    let mut clt_dec = std::mem::replace(
-        &mut ctx.clt_dec,
-        // Временный фиктивный cipher после передачи clt_dec в upload-задачу;
-        // вызывается только при Ok(true), когда управление больше не возвращается к ctx.
-        ctx.tg_dec.clone(),
-    );
-    let mut clt_enc = ctx.clt_enc.clone();
+    let clt_dec = &mut ctx.clt_dec;
+    let clt_enc = &mut ctx.clt_enc;
     let stats_up = Arc::clone(stats);
     let stats_down = Arc::clone(stats);
+    let mut stop_rx_up = stop_rx.clone();
+    let mut stop_rx_down = stop_rx;
 
     let upload_loop = async {
         loop {
-            let pkt = match read_native_mtproto_packet(clt_reader, &mut clt_dec, proto_tag).await {
-                Ok(p) => p,
-                Err(_) => break,
+            let pkt = tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut stop_rx_up) => {
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+                _ = wait_for_stop(&mut cancel_rx_up) => break,
+                res = read_native_mtproto_packet(clt_reader, clt_dec, proto_tag) => match res {
+                    Ok(p) => p,
+                    // При EOF/ошибке чтения клиента НЕ отменяем уже отправленные POST-запросы,
+                    // чтобы download_loop успел дочитать и доставить все ответы.
+                    Err(_) => break,
+                },
             };
             stats_up
                 .bytes_up
                 .fetch_add(pkt.len() as u64, Ordering::Relaxed);
-            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                break;
+            let permit = tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut stop_rx_up) => {
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+                _ = wait_for_stop(&mut cancel_rx_up) => break,
+                res = Arc::clone(&sem).acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
             };
             let client_c = client.clone();
             let url_c = api_url.clone();
+            let host_c = host.clone();
+            let cf_c = Arc::clone(cf_conn);
             let tx_c = tx_reply.clone();
             let stats_c = Arc::clone(&stats_down);
+            let mut cancel_rx_t = cancel_tx.subscribe();
             tokio::spawn(async move {
                 let _permit = permit;
                 stats_c.h2_requests.fetch_add(1, Ordering::Relaxed);
-                let resp = client_c
-                    .post(&url_c)
-                    .header("content-type", "application/octet-stream")
-                    .header("accept-encoding", "identity")
-                    .body(pkt)
-                    .send()
-                    .await;
+                let resp = tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut cancel_rx_t) => return,
+                    res = client_c
+                        .post(&url_c)
+                        .header("content-type", "application/octet-stream")
+                        .header("accept-encoding", "identity")
+                        .body(pkt)
+                        .send() => res,
+                };
                 let Ok(r) = resp else {
+                    cf_c.mark_h2_failed(&host_c);
+                    let _ = tx_c.send(H2Reply::FatalUpstream).await;
                     return;
                 };
                 let code = r.status().as_u16();
                 if matches!(code, 403 | 404 | 429 | 444) {
-                    let _ = tx_c.send(Err(-(code as i32))).await;
+                    let _ = tx_c.send(H2Reply::TransportError(-(code as i32))).await;
                     return;
                 }
                 if code != 200 {
+                    cf_c.mark_h2_failed(&host_c);
+                    let _ = tx_c.send(H2Reply::FatalUpstream).await;
                     return;
                 }
                 if r.headers()
@@ -689,57 +886,84 @@ pub async fn try_bridge_cf_h2(
                     .map(|ct| ct.to_lowercase().contains("text/html"))
                     .unwrap_or(false)
                 {
+                    cf_c.mark_h2_failed(&host_c);
+                    let _ = tx_c.send(H2Reply::FatalUpstream).await;
                     return;
                 }
-                let Ok(bytes) = r.bytes().await else {
+                let bytes_res = tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut cancel_rx_t) => return,
+                    res = r.bytes() => res,
+                };
+                let Ok(bytes) = bytes_res else {
+                    cf_c.mark_h2_failed(&host_c);
+                    let _ = tx_c.send(H2Reply::FatalUpstream).await;
                     return;
                 };
                 if bytes.is_empty() || bytes.len() % 4 != 0 {
+                    cf_c.mark_h2_failed(&host_c);
+                    let _ = tx_c.send(H2Reply::FatalUpstream).await;
                     return;
                 }
                 if bytes.len() == 4 {
                     let err_code = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                     if err_code < 0 {
-                        let _ = tx_c.send(Err(err_code)).await;
+                        let _ = tx_c.send(H2Reply::TransportError(err_code)).await;
                         return;
                     }
                 }
                 stats_c
                     .bytes_down
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                let _ = tx_c.send(Ok(bytes.to_vec())).await;
+                let _ = tx_c.send(H2Reply::Data(bytes.to_vec())).await;
             });
         }
         drop(tx_reply);
     };
 
     let download_loop = async {
-        while let Some(item) = rx_reply.recv().await {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut stop_rx_down) => {
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+                maybe_item = rx_reply.recv() => match maybe_item {
+                    Some(v) => v,
+                    None => break,
+                },
+            };
             match item {
-                Ok(body) => {
+                H2Reply::Data(body) => {
                     if let Ok(mut encoded) = encode_mtproto_reply(&body, proto_tag) {
                         use ctr::cipher::StreamCipher;
                         clt_enc.apply_keystream(&mut encoded);
                         if clt_writer.write_all(&encoded).await.is_err() {
+                            let _ = cancel_tx.send(true);
                             break;
                         }
                     }
                 }
-                Err(code) => {
-                    let mut err_buf = code.to_le_bytes().to_vec();
-                    use ctr::cipher::StreamCipher;
-                    clt_enc.apply_keystream(&mut err_buf);
-                    let _ = clt_writer.write_all(&err_buf).await;
+                H2Reply::TransportError(code) => {
+                    if let Ok(mut encoded) = encode_mtproto_reply(&code.to_le_bytes(), proto_tag) {
+                        use ctr::cipher::StreamCipher;
+                        clt_enc.apply_keystream(&mut encoded);
+                        let _ = clt_writer.write_all(&encoded).await;
+                        stats_down.bytes_down.fetch_add(4, Ordering::Relaxed);
+                    }
+                    let _ = cancel_tx.send(true);
+                    break;
+                }
+                H2Reply::FatalUpstream => {
+                    let _ = cancel_tx.send(true);
                     break;
                 }
             }
         }
     };
 
-    tokio::select! {
-        _ = upload_loop => {}
-        _ = download_loop => {}
-    }
+    tokio::join!(upload_loop, download_loop);
 
     let _ = clt_writer.shutdown().await;
     Ok(true)
@@ -805,12 +1029,12 @@ pub async fn bridge_ws_reencrypt(
     stats: Arc<TgProxyStats>,
     route_label: &'static str,
     log_fn: Arc<dyn Fn(String) + Send + Sync>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     let started = Instant::now();
     let (mut ws_reader, mut ws_writer) = ws.into_split();
     let (mut up_cipher, mut down_cipher): (ClientToTgCipher, TgToClientCipher) = ctx.into_halves();
     let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(4);
-    let (close_tx, mut close_rx) = mpsc::channel::<Vec<u8>>(1);
 
     let stats_up = Arc::clone(&stats);
     let stats_down = Arc::clone(&stats);
@@ -829,10 +1053,6 @@ pub async fn bridge_ws_reencrypt(
                         break;
                     }
                 }
-                Some(close_code) = close_rx.recv() => {
-                    ws_writer.close_gracefully(&close_code).await;
-                    break;
-                }
                 read_res = clt_reader.read(&mut buf) => {
                     match read_res {
                         Ok(0) => {
@@ -841,7 +1061,6 @@ pub async fn bridge_ws_reencrypt(
                                     let _ = ws_writer.send_binary(&tail).await;
                                 }
                             }
-                            ws_writer.close_gracefully(&[]).await;
                             break;
                         }
                         Ok(n) => {
@@ -881,6 +1100,7 @@ pub async fn bridge_ws_reencrypt(
     };
 
     let ws_to_tcp = async {
+        let mut close_code: Option<Vec<u8>> = None;
         loop {
             match ws_reader.recv_event().await {
                 Ok(Some(WsReadEvent::Binary(mut data))) => {
@@ -897,19 +1117,28 @@ pub async fn bridge_ws_reencrypt(
                     let _ = pong_tx.try_send(p);
                 }
                 Ok(Some(WsReadEvent::Close(code))) => {
-                    let _ = close_tx.try_send(code);
+                    close_code = Some(code);
                     break;
                 }
                 Ok(None) | Err(_) => break,
             }
         }
-        let _ = clt_writer.shutdown().await;
+        close_code
     };
 
+    let mut peer_close_code: Option<Vec<u8>> = None;
     tokio::select! {
         _ = tcp_to_ws => {}
-        _ = ws_to_tcp => {}
+        code = ws_to_tcp => {
+            peer_close_code = code;
+        }
+        _ = wait_for_stop(&mut stop_rx) => {}
     }
+
+    ws_writer
+        .close_gracefully(peer_close_code.as_deref().unwrap_or(&[]))
+        .await;
+    let _ = clt_writer.shutdown().await;
 
     let dc_tag = if is_media {
         format!("DC{dc}m")
@@ -931,6 +1160,7 @@ pub async fn bridge_tcp_reencrypt(
     remote: TcpStream,
     ctx: CryptoCtx,
     stats: Arc<TgProxyStats>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     let (mut rem_reader, mut rem_writer) = remote.into_split();
     let (mut up_cipher, mut down_cipher) = ctx.into_halves();
@@ -972,13 +1202,15 @@ pub async fn bridge_tcp_reencrypt(
                 }
             }
         }
-        let _ = clt_writer.shutdown().await;
     };
 
     tokio::select! {
         _ = up_task => {}
         _ = down_task => {}
+        _ = wait_for_stop(&mut stop_rx) => {}
     }
+
+    let _ = clt_writer.shutdown().await;
 }
 
 #[cfg(test)]
@@ -1017,5 +1249,28 @@ mod tests {
         assert!(parse_dc_redirects(&["bad".to_string()]).is_err());
         assert!(parse_dc_redirects(&["0:149.154.167.220".to_string()]).is_err());
         assert!(parse_dc_redirects(&["2:999.1.1.1".to_string()]).is_err());
+    }
+
+    #[test]
+    fn encodes_h2_transport_error_with_mtproto_framing() {
+        use crate::tg_proxy::crypto::{PROTO_TAG_INTERMEDIATE, PROTO_TAG_SECURE};
+
+        let err_payload = (-404i32).to_le_bytes();
+
+        let abr = encode_mtproto_reply(&err_payload, PROTO_TAG_ABRIDGED).unwrap();
+        assert_eq!(abr.len(), 5);
+        assert_eq!(abr[0], 1);
+        assert_eq!(&abr[1..5], &err_payload);
+
+        let inter = encode_mtproto_reply(&err_payload, PROTO_TAG_INTERMEDIATE).unwrap();
+        assert_eq!(inter.len(), 8);
+        assert_eq!(u32::from_le_bytes([inter[0], inter[1], inter[2], inter[3]]), 4);
+        assert_eq!(&inter[4..8], &err_payload);
+
+        let sec = encode_mtproto_reply(&err_payload, PROTO_TAG_SECURE).unwrap();
+        let total = u32::from_le_bytes([sec[0], sec[1], sec[2], sec[3]]) as usize;
+        assert_eq!(sec.len(), 4 + total);
+        assert!((4..=7).contains(&total));
+        assert_eq!(&sec[4..8], &err_payload);
     }
 }
