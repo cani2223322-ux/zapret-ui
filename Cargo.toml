@@ -1,6 +1,6 @@
 [package]
 name = "zapret-ui"
-version = "0.6.0"
+version = "0.7.0"
 description = "Нативный Windows GUI-клиент для Flowseal/zapret-discord-youtube (без Microsoft Edge / WebView2)"
 edition = "2021"
 default-run = "zapret-ui"

@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.6.0"
+  !define APP_VERSION "0.7.0"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\target\release\bundle\nsis\Zapret UI_${APP_VERSION}_x64-setup.exe"

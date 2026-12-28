@@ -1,6 +1,8 @@
 # Changelog — Zapret UI
 
 ## Не выпущено
+
+## 0.7.0 — 2026-12-28
 - **Встроенный локальный Telegram Proxy (нативный Rust, по протоколу `Flowseal/tg-ws-proxy`, MIT)**:
   - Реализованы модули `src/tg_proxy/{crypto,ws,transport,mod}.rs`: локальный MTProto-прокси (`127.0.0.1:1443`, obfuscated2 `abridged`/`intermediate`/`secure`, случайный 32-hex `secret`), пул предпрогретых WebSocket-соединений с безопасным Domain Fronting (проверка сертификата на целевой домен Telegram), балансируемый автопул Cloudflare Proxy (20 доменов с автообновлением), HTTP/2-мост для медиа (`/api`), поддержка пользовательских Cloudflare Worker и резервный Direct TCP fallback с экспоненциальным backoff.
   - Не требует прав администратора и драйвера `WinDivert`, не запускает сторонних `.exe` и не увеличивает количество системных DLL.

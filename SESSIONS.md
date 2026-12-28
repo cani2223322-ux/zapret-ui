@@ -208,3 +208,12 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**51/51** passed, 1 ignored), `dumpbin /DEPENDENTS` — только системные DLL Windows, NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.31 MiB**).
 - Осталось / next steps:
   - Визуально проверить UI после закрытия пользовательского `zapret-ui.exe` (PID `29816`); по команде пользователя выпустить `v0.7.0`.
+
+## 2026-12-28 (выпуск) — Релиз Zapret UI v0.7.0
+- Сделано:
+  - Поднята версия до `0.7.0` в `Cargo.toml`, `Cargo.lock`, `build.rs` и `installer/zapret-ui.nsi`; актуализирован `README.md`, оформлен раздел `0.7.0 — 2026-12-28` в `CHANGELOG.md`.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**51/51** passed, 1 ignored), `dumpbin /DEPENDENTS` — только системные DLL Windows (0 WebView2 / Edge / `VCRUNTIME140.dll`).
+  - Собран NSIS-установщик `Zapret UI_0.7.0_x64-setup.exe` (**6.31 MiB**, SHA-256 `bcf1bae8b8cc3f9608d497846e613f5827aba229ace2034891389faf099cb3ec`), подписан локальным ключом Ed25519; обе подписи (`.exe.sig` и `SHA256SUMS.txt.sig`) проверены встроенным публичным ключом (`VERIFIED OK`).
+  - Создан тег `v0.7.0`, отправлены ветка и тег в `origin`, опубликован GitHub Release `v0.7.0` с 4 подписанными ассетами.
+- Осталось / next steps:
+  - При желании проверить автообновление с установленной `v0.6.0` до `v0.7.0` и протестировать TG Proxy (включая LAN/QR) в живом клиенте.
