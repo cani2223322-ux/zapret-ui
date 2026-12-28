@@ -401,12 +401,14 @@ fn copy_wide_truncated(src: &str, dst: &mut [u16]) {
     }
     let max_units = dst.len() - 1;
     let mut written = 0usize;
-    for unit in src.encode_utf16() {
-        if written >= max_units {
+    let mut tmp = [0u16; 2];
+    for ch in src.chars() {
+        let units = ch.encode_utf16(&mut tmp);
+        if written + units.len() > max_units {
             break;
         }
-        dst[written] = unit;
-        written += 1;
+        dst[written..written + units.len()].copy_from_slice(units);
+        written += units.len();
     }
     dst[written] = 0;
 }
@@ -469,9 +471,11 @@ fn show_tray_balloon(
     copy_wide_truncated(body, &mut nid.szInfo);
 
     unsafe {
-        if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
-            nid.uID = 0;
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        for uid in [2u32, 1, 3, 4, 0] {
+            nid.uID = uid;
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+                break;
+            }
         }
     }
 }
@@ -750,5 +754,11 @@ mod tests {
         copy_wide_truncated("Ок", &mut small);
         assert_eq!(small[2], 0);
         assert_eq!(String::from_utf16_lossy(&small[..2]), "Ок");
+
+        // 4-байтовый символ (суррогатная пара UTF-16) не должен разрезаться пополам.
+        let mut sur = [0xFFFFu16; 3];
+        copy_wide_truncated("A🚀B", &mut sur);
+        assert_eq!(sur[1], 0);
+        assert_eq!(String::from_utf16(&sur[..1]).unwrap(), "A");
     }
 }

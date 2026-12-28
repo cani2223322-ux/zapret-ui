@@ -165,3 +165,16 @@
   - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**46/46** за 0.83 с, +6 новых тестов), пересобран NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.27 MiB**), `dumpbin /DEPENDENTS` — только системные DLL Windows. Обновлён `CHANGELOG.md` (`## Не выпущено`).
 - Осталось / next steps:
   - Провести аудит/живое тестирование новых функций (LAN+QR, уведомления в трее, «Проверить маршруты», бэкап, Топ-5) после закрытия запущенного `zapret-ui.exe`, и по команде пользователя выпустить `v0.7.0`.
+
+## 2026-12-28 — Аудит и исправление 9 багов в пакете из 6 новых функций
+- Сделано:
+  - Проведён полный аудит изменений `5afaa1f` (`backup.rs`, `tray.rs`, `autotest.rs`, `backend.rs`, `transport.rs`, `ui/home.rs`, `ui/mod.rs`, `ui/telegram.rs`).
+  - Исправлено 9 багов:
+    - `src/tray.rs`: исправлен `uID` в `show_tray_balloon` (`[2, 1, 3, 4, 0]` — `tray-icon 0.29` выдаёт `internal_id = 2`) и обрезка `copy_wide_truncated` по границам `char` (не рвёт суррогатные пары UTF-16).
+    - `src/autotest.rs`: `merge_autotest_results()` (+ тест) удаляет провалившиеся проверенные стратегии при merge в режиме «Топ-5», сохраняя непроверенные.
+    - `src/backup.rs`, `src/backend.rs`: нормализация доменов TG при импорте, `process_op_lock` и проверка `autotest.running`, `resolve_active_dir`, перезапуск обхода после импорта, вывод ошибки привязки порта TG Proxy, `start_autotest` возвращает `(total, first_name)`, `spawn_probe_tg_routes` принимает `override_cfg`.
+    - `src/tg_proxy/transport.rs`: `probe_tg_routes` уважает `enable_h2_media` и добавляет plain HTTP fallback для `CF Proxy` и `CF Worker`.
+    - `src/ui/home.rs`, `src/ui/mod.rs`, `src/ui/telegram.rs`: исправлен прогресс-бар и `1 / 5` в «Топ-5», кэширование `tg_cached_lan_ip` и `tg_qr_cache` (+ кнопка «Обновить IP» и подсказка при `dirty`), тест несохранённых настроек в «Проверить маршруты», фикс вёрстки строк маршрутов (обрезка длинного домена без выталкивания пинга и `×`), компактная кнопка «Сброс» статистики.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**47/47** за 1.04 с), пересобран NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.28 MiB**), `dumpbin /DEPENDENTS` — только системные DLL Windows. Обновлён `CHANGELOG.md` (`## Не выпущено`).
+- Осталось / next steps:
+  - Протестировать вручную все новые функции после закрытия запущенного `zapret-ui.exe` и по команде пользователя выпустить `v0.7.0`.

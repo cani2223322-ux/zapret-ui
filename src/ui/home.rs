@@ -432,7 +432,11 @@ fn build_status_texts(app: &ZapretApp, proc_state: &str) -> (String, String, Opt
 
     if app.autotest.active {
         let idx = app.autotest.current_index.max(1);
-        let total = app.autotest.total.max(app.strategies.len()).max(1);
+        let total = if app.autotest.total > 0 {
+            app.autotest.total
+        } else {
+            app.strategies.len().max(1)
+        };
         let title = if app.autotest.cancelling {
             "Остановка...".to_string()
         } else {
@@ -545,7 +549,11 @@ fn render_service_card(ui: &mut Ui, name: &str, is_discord: bool, st: &ServiceUi
 }
 
 fn render_autotest_bar(ui: &mut Ui, app: &ZapretApp) {
-    let total = app.autotest.total.max(app.strategies.len()).max(1);
+    let total = if app.autotest.total > 0 {
+        app.autotest.total
+    } else {
+        app.strategies.len().max(1)
+    };
     let pct = (app.autotest.current_index as f32 / total as f32).clamp(0.0, 1.0);
     let avail_w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 36.0), Sense::hover());

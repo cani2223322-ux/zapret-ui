@@ -532,10 +532,11 @@ impl AppCore {
         self.tg_proxy.reset_stats()
     }
 
-    pub fn spawn_probe_tg_routes(self: &Arc<Self>) {
+    pub fn spawn_probe_tg_routes(self: &Arc<Self>, override_cfg: Option<TgProxyConfig>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
-            let cfg = core.config.lock().unwrap().tg_proxy.clone();
+            let cfg = override_cfg
+                .unwrap_or_else(|| core.config.lock().unwrap().tg_proxy.clone());
             let report = probe_tg_routes(cfg).await;
             core.emit(UiEvent::TgRoutesProbed(report));
         });
@@ -586,6 +587,12 @@ impl AppCore {
     pub fn spawn_import_backup(self: &Arc<Self>) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::BackupImported(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
+                return;
+            }
             let picked = tokio::task::spawn_blocking(|| {
                 rfd::FileDialog::new()
                     .set_title("Импорт резервной копии Zapret UI")
@@ -599,6 +606,14 @@ impl AppCore {
                 core.emit(UiEvent::BackupImported(Err(String::new())));
                 return;
             };
+
+            let _proc_op = core.process_op_lock.lock().await;
+            if core.autotest.running.load(Ordering::SeqCst) {
+                core.emit(UiEvent::BackupImported(Err(
+                    "Дождитесь завершения автоподбора стратегий.".to_string(),
+                )));
+                return;
+            }
 
             let cfg_path = core.config_path.clone();
             let bundled = core.bundled_dir.clone();
@@ -616,27 +631,42 @@ impl AppCore {
             .and_then(|r| r);
 
             match import_res {
-                Ok((new_cfg, lists_count)) => {
+                Ok((mut new_cfg, lists_count)) => {
+                    let _ = resolve_active_dir(
+                        &mut new_cfg,
+                        core.bundled_dir.as_deref(),
+                        &core.config_path,
+                    );
                     {
                         let mut cfg = core.config.lock().unwrap();
                         *cfg = new_cfg.clone();
                     }
-                    let _op = core.tg_proxy_op_lock.lock().await;
-                    if core.tg_proxy.is_running() {
-                        let _ = core.tg_proxy.start_async(new_cfg.tg_proxy.clone()).await;
-                    } else {
-                        core.tg_proxy.sync_stopped_config(
-                            new_cfg.tg_proxy.port,
-                            &new_cfg.tg_proxy.secret,
-                            new_cfg.tg_proxy.allow_lan,
-                        );
+                    let (_, restarted_bypass) = core.restart_if_running().await;
+                    let mut tg_error: Option<String> = None;
+                    {
+                        let _op = core.tg_proxy_op_lock.lock().await;
+                        if core.tg_proxy.is_running() {
+                            let st = core.tg_proxy.start_async(new_cfg.tg_proxy.clone()).await;
+                            tg_error = st.error;
+                        } else {
+                            core.tg_proxy.sync_stopped_config(
+                                new_cfg.tg_proxy.port,
+                                &new_cfg.tg_proxy.secret,
+                                new_cfg.tg_proxy.allow_lan,
+                            );
+                        }
                     }
                     core.sync_tray();
                     let snap = core.initial_snapshot();
-                    let msg = format!(
-                        "Настройки восстановлены (списков: {lists_count})"
-                    );
+                    let msg = if restarted_bypass {
+                        format!("Настройки восстановлены (списков: {lists_count}, обход перезапущен)")
+                    } else {
+                        format!("Настройки восстановлены (списков: {lists_count})")
+                    };
                     core.emit(UiEvent::BackupImported(Ok((msg, snap))));
+                    if let Some(err) = tg_error {
+                        core.emit_toast(err, true);
+                    }
                 }
                 Err(err) => core.emit(UiEvent::BackupImported(Err(err))),
             }
@@ -1414,7 +1444,7 @@ impl AppCore {
         });
     }
 
-    pub fn start_autotest(self: &Arc<Self>, mode: AutotestMode) -> Result<usize, String> {
+    pub fn start_autotest(self: &Arc<Self>, mode: AutotestMode) -> Result<(usize, String), String> {
         if !self.is_admin {
             return Err(
                 "Для автоподбора стратегий нужны права администратора (для драйвера WinDivert)."
@@ -1475,6 +1505,10 @@ impl AppCore {
 
         self.autotest.cancel.store(false, Ordering::SeqCst);
         let total = strategies.len();
+        let first_name = strategies
+            .first()
+            .map(|s| s.display_name.clone())
+            .unwrap_or_default();
         // Сразу переключаем иконку трея в голубое состояние Testing.
         self.sync_tray();
 
@@ -1512,7 +1546,7 @@ impl AppCore {
             op_guard,
         );
 
-        Ok(total)
+        Ok((total, first_name))
     }
 
     pub fn cancel_autotest(&self) -> bool {

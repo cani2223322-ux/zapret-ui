@@ -169,6 +169,8 @@ pub struct ZapretApp {
     pub tg_log_text: String,
     pub tg_status_last_refresh: Instant,
     pub tg_show_qr_modal: bool,
+    pub tg_cached_lan_ip: Option<String>,
+    pub tg_qr_cache: Option<(String, usize, Vec<bool>)>,
     pub tg_firewall_busy: bool,
     pub tg_probing_routes: bool,
     pub tg_route_report: Option<TgRouteProbeReport>,
@@ -275,6 +277,8 @@ impl ZapretApp {
             tg_log_text: String::new(),
             tg_status_last_refresh: Instant::now(),
             tg_show_qr_modal: false,
+            tg_cached_lan_ip: None,
+            tg_qr_cache: None,
             tg_firewall_busy: false,
             tg_probing_routes: false,
             tg_route_report: None,
@@ -487,17 +491,13 @@ impl ZapretApp {
 
         self.autotest.last_message = None;
         match self.core.start_autotest(mode) {
-            Ok(total) => {
+            Ok((total, first_name)) => {
                 self.autotest = AutotestUiState {
                     active: true,
                     cancelling: false,
                     current_index: 1,
                     total: total.max(1),
-                    current_name: self
-                        .strategies
-                        .first()
-                        .map(|s| s.display_name.clone())
-                        .unwrap_or_default(),
+                    current_name: first_name,
                     passed_count: 0,
                     best_name: None,
                     best_latency_ms: None,

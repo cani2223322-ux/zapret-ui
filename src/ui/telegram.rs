@@ -134,6 +134,8 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         .on_hover_text("Показать QR-код для подключения Telegram на телефоне по Wi-Fi")
                         .clicked()
                     {
+                        app.tg_cached_lan_ip =
+                            app.tg_proxy_status.lan_ip.clone().or_else(detect_lan_ipv4);
                         app.tg_show_qr_modal = true;
                     }
                     let probe_lbl = if app.tg_probing_routes {
@@ -146,7 +148,8 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         .clicked()
                     {
                         app.tg_probing_routes = true;
-                        app.core.spawn_probe_tg_routes();
+                        let override_cfg = build_config_from_ui(app).ok();
+                        app.core.spawn_probe_tg_routes(override_cfg);
                     }
                     if is_running
                         && action_button(ui, "Перезапустить", BtnKind::Normal, !app.tg_proxy_busy)
@@ -170,12 +173,6 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                             ui.set_width((rw - 18.0).max(120.0));
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&report.summary)
-                                        .size(10.8)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -192,6 +189,20 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                         {
                                             app.tg_route_report = None;
                                         }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&report.summary)
+                                                            .size(10.8)
+                                                            .strong()
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                        );
                                     },
                                 );
                             });
@@ -214,18 +225,6 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                     _ => TEXT_MUTED,
                                 };
                                 let row = ui.horizontal(|ui| {
-                                    status_dot(ui, dot_c, 6.0);
-                                    ui.label(
-                                        RichText::new(&item.name)
-                                            .size(10.8)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(&item.detail)
-                                            .size(10.4)
-                                            .color(TEXT_SECONDARY),
-                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -234,6 +233,26 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                                     .size(10.5)
                                                     .strong()
                                                     .color(right_c),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    status_dot(ui, dot_c, 6.0);
+                                                    ui.label(
+                                                        RichText::new(&item.name)
+                                                            .size(10.8)
+                                                            .strong()
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&item.detail)
+                                                                .size(10.4)
+                                                                .color(TEXT_SECONDARY),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
                                             );
                                         },
                                     );
@@ -265,7 +284,26 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if action_button(ui, "Сброс", BtnKind::Normal, true)
+                                        let has_stats = app.tg_proxy_status.total_connections > 0
+                                            || app.tg_proxy_status.ws_connections > 0
+                                            || app.tg_proxy_status.cf_connections > 0
+                                            || app.tg_proxy_status.h2_requests > 0
+                                            || app.tg_proxy_status.tcp_fallbacks > 0
+                                            || app.tg_proxy_status.bytes_up > 0
+                                            || app.tg_proxy_status.bytes_down > 0;
+                                        let reset_btn = egui::Button::new(
+                                            RichText::new("Сброс").size(10.0).color(if has_stats {
+                                                TEXT_SECONDARY
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(0.0, 19.0));
+                                        if ui
+                                            .add_enabled(has_stats, reset_btn)
                                             .on_hover_text("Сбросить счётчики трафика и сессий без перезапуска")
                                             .clicked()
                                         {
@@ -841,7 +879,7 @@ pub fn render_tg_qr_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                 return;
             }
 
-            let lan_ip = app.tg_proxy_status.lan_ip.clone().or_else(detect_lan_ipv4);
+            let lan_ip = app.tg_cached_lan_ip.clone();
             let port = app.tg_proxy_config.port;
             let secret = app.tg_proxy_config.secret.clone();
             let lan_link = lan_ip
@@ -864,58 +902,89 @@ pub fn render_tg_qr_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                     if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
                         app.tg_show_qr_modal = false;
                     }
+                    if action_button(ui, "Обновить IP", BtnKind::Accent, true).clicked() {
+                        app.tg_cached_lan_ip = detect_lan_ipv4();
+                    }
                 });
                 return;
             };
 
+            let needs_rebuild = app
+                .tg_qr_cache
+                .as_ref()
+                .map(|(k, _, _)| k != &link)
+                .unwrap_or(true);
+            if needs_rebuild {
+                if let Ok(code) =
+                    qrcode::QrCode::with_error_correction_level(link.as_bytes(), qrcode::EcLevel::M)
+                {
+                    let width = code.width();
+                    let mut modules = Vec::with_capacity(width * width);
+                    for y in 0..width {
+                        for x in 0..width {
+                            modules.push(code[(x, y)] == qrcode::Color::Dark);
+                        }
+                    }
+                    app.tg_qr_cache = Some((link.clone(), width, modules));
+                } else {
+                    app.tg_qr_cache = None;
+                }
+            }
+
             ui.vertical_centered(|ui| {
-                match qrcode::QrCode::with_error_correction_level(
-                    link.as_bytes(),
-                    qrcode::EcLevel::M,
-                ) {
-                    Ok(code) => {
-                        let width = code.width();
-                        let quiet = 3usize;
-                        let total_mods = (width + quiet * 2) as f32;
-                        let px_size = 200.0;
-                        let cell = px_size / total_mods;
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(px_size), egui::Sense::hover());
-                        let painter = ui.painter();
-                        painter.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
-                        for y in 0..width {
-                            for x in 0..width {
-                                if code[(x, y)] == qrcode::Color::Dark {
-                                    let min = egui::Pos2::new(
-                                        rect.left() + (x + quiet) as f32 * cell,
-                                        rect.top() + (y + quiet) as f32 * cell,
-                                    );
-                                    let mrect =
-                                        egui::Rect::from_min_size(min, Vec2::splat(cell + 0.35));
-                                    painter.rect_filled(mrect, 0.0, Color32::from_rgb(15, 23, 42));
-                                }
+                if let Some((_, width, modules)) = app.tg_qr_cache.as_ref() {
+                    let width = *width;
+                    let quiet = 3usize;
+                    let total_mods = (width + quiet * 2) as f32;
+                    let px_size = 200.0;
+                    let cell = px_size / total_mods;
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(px_size), egui::Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
+                    for y in 0..width {
+                        for x in 0..width {
+                            if modules[y * width + x] {
+                                let min = egui::Pos2::new(
+                                    rect.left() + (x + quiet) as f32 * cell,
+                                    rect.top() + (y + quiet) as f32 * cell,
+                                );
+                                let mrect =
+                                    egui::Rect::from_min_size(min, Vec2::splat(cell + 0.35));
+                                painter.rect_filled(mrect, 0.0, Color32::from_rgb(15, 23, 42));
                             }
                         }
                     }
-                    Err(e) => {
-                        ui.label(
-                            RichText::new(format!("Ошибка QR: {e}"))
-                                .size(11.0)
-                                .color(ACCENT_ROSE),
-                        );
-                    }
+                } else {
+                    ui.label(
+                        RichText::new("Не удалось сформировать QR-код.")
+                            .size(11.0)
+                            .color(ACCENT_ROSE),
+                    );
                 }
             });
 
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(format!("{ip}:{port}"))
-                        .monospace()
-                        .size(12.0)
-                        .strong()
-                        .color(ACCENT_MINT),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{ip}:{port}"))
+                            .monospace()
+                            .size(12.0)
+                            .strong()
+                            .color(ACCENT_MINT),
+                    );
+                    let refresh_btn = egui::Button::new(
+                        RichText::new("Обновить IP").size(10.0).color(TEXT_SECONDARY),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 10))
+                    .stroke(Stroke::new(1.0, CARD_BORDER))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(0.0, 19.0));
+                    if ui.add(refresh_btn).clicked() {
+                        app.tg_cached_lan_ip = detect_lan_ipv4();
+                    }
+                });
             });
             ui.add_space(4.0);
             let box_w = ui.available_width();
@@ -967,7 +1036,14 @@ pub fn render_tg_qr_modal(app: &mut ZapretApp, ctx: &egui::Context) {
                 }
             });
 
-            if app.tg_proxy_status.state != "running" {
+            if app.is_tg_form_dirty() {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new("Есть несохранённые изменения — сохраните настройки, чтобы обновить QR-код.")
+                        .size(10.5)
+                        .color(ACCENT_AMBER),
+                );
+            } else if app.tg_proxy_status.state != "running" {
                 ui.add_space(5.0);
                 ui.label(
                     RichText::new("Не забудьте включить TG Proxy, чтобы телефон смог подключиться.")

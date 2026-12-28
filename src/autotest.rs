@@ -141,6 +141,26 @@ pub fn select_fast_top_strategies(
     picked
 }
 
+pub(crate) fn merge_autotest_results(
+    existing: &mut BTreeMap<String, StrategyAutotestScore>,
+    tested_files: &[String],
+    fresh: &BTreeMap<String, StrategyAutotestScore>,
+) -> bool {
+    let mut changed = false;
+    for name in tested_files {
+        if !fresh.contains_key(name) && existing.remove(name).is_some() {
+            changed = true;
+        }
+    }
+    for (k, v) in fresh {
+        if existing.get(k) != Some(v) {
+            existing.insert(k.clone(), v.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_autotest(
     rt: tokio::runtime::Handle,
@@ -163,6 +183,7 @@ pub fn spawn_autotest(
         let total = strategies.len();
         let mut best: Option<CandidateScore> = None;
         let mut results: BTreeMap<String, StrategyAutotestScore> = BTreeMap::new();
+        let mut tested_files: Vec<String> = Vec::new();
         let mut passed_count = 0usize;
         let mut tested_count = 0usize;
         let mut cancelled = false;
@@ -222,6 +243,7 @@ pub fn spawn_autotest(
             }
 
             let probe = probe_for_autotest(&extra_domains).await;
+            tested_files.push(item.file_name.clone());
             let tier = probe.tier();
 
             if tier > 0 {
@@ -254,19 +276,21 @@ pub fn spawn_autotest(
 
         // Сохраняем результаты всех рабочих стратегий в config.json,
         // чтобы они отображались в списке стратегий и в меню трея.
-        let saved_results = if !results.is_empty() {
-            let mut cfg = config.lock().unwrap();
-            if merge_results {
-                for (k, v) in &results {
-                    cfg.last_autotest_results.insert(k.clone(), v.clone());
+        let saved_results = if merge_results {
+            if !tested_files.is_empty() && (!cancelled || !results.is_empty()) {
+                let mut cfg = config.lock().unwrap();
+                if merge_autotest_results(&mut cfg.last_autotest_results, &tested_files, &results) {
+                    let _ = save_config(&config_path, &cfg);
                 }
+                cfg.last_autotest_results.clone()
             } else {
-                cfg.last_autotest_results = results.clone();
+                config.lock().unwrap().last_autotest_results.clone()
             }
+        } else if !results.is_empty() {
+            let mut cfg = config.lock().unwrap();
+            cfg.last_autotest_results = results.clone();
             let _ = save_config(&config_path, &cfg);
             cfg.last_autotest_results.clone()
-        } else if merge_results {
-            config.lock().unwrap().last_autotest_results.clone()
         } else {
             results.clone()
         };
@@ -445,5 +469,59 @@ mod tests {
         let top = select_fast_top_strategies(&all, &saved, Some("f.bat"), 5);
         let names: Vec<&str> = top.iter().map(|s| s.file_name.as_str()).collect();
         assert_eq!(names, vec!["d.bat", "b.bat", "f.bat", "a.bat", "c.bat"]);
+    }
+
+    #[test]
+    fn merge_autotest_results_evicts_failed_tested_and_keeps_untested() {
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "failed_now.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 40,
+            },
+        );
+        existing.insert(
+            "updated.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 2,
+                latency_ms: 120,
+            },
+        );
+        existing.insert(
+            "untested.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 90,
+            },
+        );
+
+        let tested = vec!["failed_now.bat".to_string(), "updated.bat".to_string()];
+        let mut fresh = BTreeMap::new();
+        fresh.insert(
+            "updated.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 65,
+            },
+        );
+
+        let changed = merge_autotest_results(&mut existing, &tested, &fresh);
+        assert!(changed);
+        assert!(!existing.contains_key("failed_now.bat"));
+        assert_eq!(
+            existing.get("updated.bat"),
+            Some(&StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 65,
+            })
+        );
+        assert_eq!(
+            existing.get("untested.bat"),
+            Some(&StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 90,
+            })
+        );
     }
 }

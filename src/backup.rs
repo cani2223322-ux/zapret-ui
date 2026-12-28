@@ -90,6 +90,11 @@ pub fn import_backup(
         ));
     }
 
+    backup.config.tg_proxy.cf_user_domains =
+        crate::tg_proxy::transport::normalize_domain_list(&backup.config.tg_proxy.cf_user_domains);
+    backup.config.tg_proxy.cf_worker_domains = crate::tg_proxy::transport::normalize_domain_list(
+        &backup.config.tg_proxy.cf_worker_domains,
+    );
     backup.config.tg_proxy.ensure_secret();
     backup.config.tg_proxy.validate()?;
 

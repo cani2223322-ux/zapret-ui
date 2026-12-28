@@ -1453,6 +1453,7 @@ pub async fn probe_tg_routes(cfg: crate::tg_proxy::TgProxyConfig) -> TgRouteProb
     };
 
     let cf_enabled = cfg.enable_cf_proxy;
+    let h2_enabled = cfg.enable_h2_media;
     let cf_user = normalize_domain_list(&cfg.cf_user_domains);
     let cf_fut = async move {
         if !cf_enabled {
@@ -1473,11 +1474,15 @@ pub async fn probe_tg_routes(cfg: crate::tg_proxy::TgProxyConfig) -> TgRouteProb
         };
         domains.truncate(3);
 
-        let h2_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .ok();
+        let h2_client = if h2_enabled {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .connect_timeout(Duration::from_secs(3))
+                .build()
+                .ok()
+        } else {
+            None
+        };
 
         let mut last_err: Option<String> = None;
         for base in domains {
@@ -1504,30 +1509,43 @@ pub async fn probe_tg_routes(cfg: crate::tg_proxy::TgProxyConfig) -> TgRouteProb
                 }
             }
 
-            let started = Instant::now();
-            match RawWebSocket::connect(&host, &host, WS_PATH, None, true, Duration::from_secs(4))
+            for (secure, timeout_s, mode_label) in [(true, 4u64, "WS"), (false, 3u64, "WS (HTTP)")] {
+                let started = Instant::now();
+                match RawWebSocket::connect(
+                    &host,
+                    &host,
+                    WS_PATH,
+                    None,
+                    secure,
+                    Duration::from_secs(timeout_s),
+                )
                 .await
-            {
-                Ok(ws) => {
-                    let ms = started.elapsed().as_millis().max(1) as u64;
-                    ws.close().await;
-                    return TgRouteProbeItem {
-                        name: "CF Proxy".to_string(),
-                        detail: format!("WS • {base}"),
-                        status: "ok".to_string(),
-                        latency_ms: Some(ms),
-                        note: None,
-                    };
-                }
-                Err(err) => {
-                    last_err = Some(err.to_string());
+                {
+                    Ok(ws) => {
+                        let ms = started.elapsed().as_millis().max(1) as u64;
+                        ws.close().await;
+                        return TgRouteProbeItem {
+                            name: "CF Proxy".to_string(),
+                            detail: format!("{mode_label} • {base}"),
+                            status: "ok".to_string(),
+                            latency_ms: Some(ms),
+                            note: None,
+                        };
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                    }
                 }
             }
         }
 
         TgRouteProbeItem {
             name: "CF Proxy".to_string(),
-            detail: "HTTP/2 и WS недоступны".to_string(),
+            detail: if h2_enabled {
+                "HTTP/2 и WS недоступны".to_string()
+            } else {
+                "WS недоступен".to_string()
+            },
             status: "fail".to_string(),
             latency_ms: None,
             note: last_err,
@@ -1546,28 +1564,41 @@ pub async fn probe_tg_routes(cfg: crate::tg_proxy::TgProxyConfig) -> TgRouteProb
             };
         };
         let path = "/apiws?dst=149.154.167.51&dc=2";
-        let started = Instant::now();
-        match RawWebSocket::connect(&domain, &domain, path, None, true, Duration::from_secs(5))
+        let mut last_err: Option<String> = None;
+        for (secure, timeout_s, suffix) in [(true, 5u64, ""), (false, 3u64, " (HTTP)")] {
+            let started = Instant::now();
+            match RawWebSocket::connect(
+                &domain,
+                &domain,
+                path,
+                None,
+                secure,
+                Duration::from_secs(timeout_s),
+            )
             .await
-        {
-            Ok(ws) => {
-                let ms = started.elapsed().as_millis().max(1) as u64;
-                ws.close().await;
-                TgRouteProbeItem {
-                    name: "CF Worker".to_string(),
-                    detail: domain,
-                    status: "ok".to_string(),
-                    latency_ms: Some(ms),
-                    note: None,
+            {
+                Ok(ws) => {
+                    let ms = started.elapsed().as_millis().max(1) as u64;
+                    ws.close().await;
+                    return TgRouteProbeItem {
+                        name: "CF Worker".to_string(),
+                        detail: format!("{domain}{suffix}"),
+                        status: "ok".to_string(),
+                        latency_ms: Some(ms),
+                        note: None,
+                    };
+                }
+                Err(err) => {
+                    last_err = Some(err.to_string());
                 }
             }
-            Err(err) => TgRouteProbeItem {
-                name: "CF Worker".to_string(),
-                detail: domain,
-                status: "fail".to_string(),
-                latency_ms: None,
-                note: Some(err.to_string()),
-            },
+        }
+        TgRouteProbeItem {
+            name: "CF Worker".to_string(),
+            detail: domain,
+            status: "fail".to_string(),
+            latency_ms: None,
+            note: last_err,
         }
     };
 
