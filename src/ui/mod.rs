@@ -1,5 +1,6 @@
 pub mod home;
 pub mod tabs;
+pub mod telegram;
 pub mod theme;
 
 use crate::backend::{AppCore, InitialSnapshot, UiEvent};
@@ -10,6 +11,7 @@ use crate::probe::CustomSiteCheck;
 use crate::process::ProcessStatus;
 use crate::single_instance::SingleInstanceGuard;
 use crate::strategy::StrategyItem;
+use crate::tg_proxy::{transport::normalize_domain_list, TgProxyConfig, TgProxyStatus};
 use crate::tools::{AppUpdateCheck, DiagnosticItem};
 use crate::ui::theme::{
     install_fonts_and_style, nav_tab_button, paint_ambient_backdrop, paint_power_icon, pill_badge,
@@ -26,6 +28,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Home,
+    Telegram,
     Filters,
     Lists,
     Tools,
@@ -142,6 +145,22 @@ pub struct ZapretApp {
     pub confirm_clear_discord_until: Option<f64>,
     pub clearing_discord: bool,
 
+    // Вкладка Telegram
+    pub tg_proxy_config: TgProxyConfig,
+    pub tg_proxy_status: TgProxyStatus,
+    pub tg_proxy_busy: bool,
+    pub tg_auto_start: bool,
+    pub tg_port_input: String,
+    pub tg_secret_input: String,
+    pub tg_dc_mode: String,
+    pub tg_cf_proxy: bool,
+    pub tg_h2_media: bool,
+    pub tg_worker_input: String,
+    pub tg_user_domains_input: String,
+    pub tg_log_expanded: bool,
+    pub tg_log_text: String,
+    pub tg_status_last_refresh: Instant,
+
     // Модалка и toast
     pub show_about: bool,
     toast: Option<ToastState>,
@@ -224,6 +243,21 @@ impl ZapretApp {
             engine_log_last_refresh: Instant::now(),
             confirm_clear_discord_until: None,
             clearing_discord: false,
+            tg_proxy_config: snap.tg_proxy_config.clone(),
+            tg_proxy_status: snap.tg_proxy_status,
+            tg_proxy_busy: false,
+            tg_auto_start: snap.tg_proxy_config.auto_start,
+            tg_port_input: snap.tg_proxy_config.port.to_string(),
+            tg_secret_input: snap.tg_proxy_config.secret.clone(),
+            tg_dc_mode: telegram::dc_mode_from_redirects(&snap.tg_proxy_config.dc_redirects)
+                .to_string(),
+            tg_cf_proxy: snap.tg_proxy_config.enable_cf_proxy,
+            tg_h2_media: snap.tg_proxy_config.enable_h2_media,
+            tg_worker_input: snap.tg_proxy_config.cf_worker_domains.join(", "),
+            tg_user_domains_input: snap.tg_proxy_config.cf_user_domains.join(", "),
+            tg_log_expanded: false,
+            tg_log_text: String::new(),
+            tg_status_last_refresh: Instant::now(),
             show_about: false,
             toast: None,
             started_at: Instant::now(),
@@ -238,6 +272,7 @@ impl ZapretApp {
             if let Some(tab) = arg.strip_prefix("--tab=") {
                 has_tab_arg = true;
                 match tab {
+                    "telegram" => app.switch_tab(ActiveTab::Telegram),
                     "filters" => app.switch_tab(ActiveTab::Filters),
                     "lists" => app.switch_tab(ActiveTab::Lists),
                     "tools" => {
@@ -261,6 +296,11 @@ impl ZapretApp {
         } else {
             app.trigger_refresh_services();
         }
+
+        // Автовключение локального Telegram Proxy (не требует прав администратора).
+        if !has_tab_arg && app.tg_proxy_config.auto_start {
+            app.toggle_tg_proxy();
+        }
         app
     }
 
@@ -271,6 +311,42 @@ impl ZapretApp {
 
     pub fn is_list_dirty(&self) -> bool {
         self.list_loaded_once && self.list_editor_text != self.list_saved_text
+    }
+
+    pub fn is_tg_form_dirty(&self) -> bool {
+        let port_changed = self.tg_port_input.trim() != self.tg_proxy_config.port.to_string();
+        let secret_changed =
+            !self.tg_secret_input.trim().eq_ignore_ascii_case(&self.tg_proxy_config.secret);
+        let auto_changed = self.tg_auto_start != self.tg_proxy_config.auto_start;
+        let dc_changed =
+            self.tg_dc_mode != telegram::dc_mode_from_redirects(&self.tg_proxy_config.dc_redirects);
+        let cf_changed = self.tg_cf_proxy != self.tg_proxy_config.enable_cf_proxy;
+        let h2_changed = self.tg_h2_media != self.tg_proxy_config.enable_h2_media;
+        let worker_changed = normalize_domain_list(&[self.tg_worker_input.clone()])
+            != self.tg_proxy_config.cf_worker_domains;
+        let domains_changed = normalize_domain_list(&[self.tg_user_domains_input.clone()])
+            != self.tg_proxy_config.cf_user_domains;
+        port_changed
+            || secret_changed
+            || auto_changed
+            || dc_changed
+            || cf_changed
+            || h2_changed
+            || worker_changed
+            || domains_changed
+    }
+
+    pub fn toggle_tg_proxy(&mut self) {
+        if self.tg_proxy_busy {
+            return;
+        }
+        let enable = self.tg_proxy_status.state != "running";
+        self.tg_proxy_busy = true;
+        if enable {
+            self.tg_proxy_status.state = "starting".to_string();
+            self.tg_proxy_status.error = None;
+        }
+        self.core.spawn_toggle_tg_proxy(enable);
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -910,6 +986,50 @@ impl ZapretApp {
                         Err(err) => self.show_toast(err, true),
                     }
                 }
+                UiEvent::TgProxyChanged(status) => {
+                    self.tg_proxy_busy = false;
+                    let err_msg = status.error.clone();
+                    self.tg_proxy_status = status;
+                    self.tg_status_last_refresh = Instant::now();
+                    if self.tg_log_expanded {
+                        self.tg_log_text = self.core.tg_proxy_logs_snapshot();
+                    }
+                    if let Some(err) = err_msg {
+                        self.show_toast(err, true);
+                    }
+                }
+                UiEvent::TgProxyConfigSaved(res) => {
+                    self.tg_proxy_busy = false;
+                    match res {
+                        Ok((cfg, status)) => {
+                            let was_running = status.state == "running";
+                            self.tg_auto_start = cfg.auto_start;
+                            self.tg_port_input = cfg.port.to_string();
+                            self.tg_secret_input = cfg.secret.clone();
+                            self.tg_dc_mode =
+                                telegram::dc_mode_from_redirects(&cfg.dc_redirects).to_string();
+                            self.tg_cf_proxy = cfg.enable_cf_proxy;
+                            self.tg_h2_media = cfg.enable_h2_media;
+                            self.tg_worker_input = cfg.cf_worker_domains.join(", ");
+                            self.tg_user_domains_input = cfg.cf_user_domains.join(", ");
+                            self.tg_proxy_config = cfg;
+                            self.tg_proxy_status = status;
+                            self.tg_status_last_refresh = Instant::now();
+                            if self.tg_log_expanded {
+                                self.tg_log_text = self.core.tg_proxy_logs_snapshot();
+                            }
+                            self.show_toast(
+                                if was_running {
+                                    "Настройки TG Proxy сохранены (перезапущен)"
+                                } else {
+                                    "Настройки TG Proxy сохранены"
+                                },
+                                false,
+                            );
+                        }
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
                 UiEvent::RequestShowWindow => {
                     self.core.wake_window_show();
                 }
@@ -1207,8 +1327,17 @@ impl ZapretApp {
             None
         };
 
+        let tg_badge = if self.tg_proxy_status.state == "running" {
+            Some(ACCENT_ACTIVE_BRIGHT)
+        } else if self.tg_proxy_status.state == "error" {
+            Some(ACCENT_ERROR)
+        } else {
+            None
+        };
+
         let tabs = [
             (ActiveTab::Home, TabIcon::Home, "Главная", None),
+            (ActiveTab::Telegram, TabIcon::Telegram, "Telegram", tg_badge),
             (ActiveTab::Filters, TabIcon::Filters, "Фильтры", None),
             (ActiveTab::Lists, TabIcon::Lists, "Списки", lists_badge),
             (ActiveTab::Tools, TabIcon::Tools, "Сервис", tools_badge),
@@ -1216,12 +1345,12 @@ impl ZapretApp {
 
         Frame::new()
             .fill(BG_TABS)
-            .inner_margin(Margin::symmetric(12, 6))
+            .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let item_w = ((ui.available_width() - 15.0) / 4.0).max(60.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let item_w = ((ui.available_width() - 16.0) / 5.0).max(58.0);
 
                     for (tab, icon, title, badge) in tabs {
                         let active = self.active_tab == tab;
@@ -1345,6 +1474,7 @@ impl eframe::App for ZapretApp {
 
                 match self.active_tab {
                     ActiveTab::Home => home::render_home_tab(self, ui),
+                    ActiveTab::Telegram => telegram::render_telegram_tab(self, ui),
                     ActiveTab::Filters => tabs::render_filters_tab(self, ui),
                     ActiveTab::Lists => tabs::render_lists_tab(self, ui),
                     ActiveTab::Tools => tabs::render_tools_tab(self, ui),

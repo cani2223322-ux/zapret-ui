@@ -11,6 +11,7 @@ pub mod probe;
 pub mod process;
 pub mod single_instance;
 pub mod strategy;
+pub mod tg_proxy;
 pub mod tools;
 pub mod tray;
 pub mod ui;
@@ -92,6 +93,7 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
                 &snap.strategies,
                 snap.selected_strategy.as_deref(),
                 &snap.autotest_results,
+                snap.tg_proxy_status.state == "running",
                 Arc::new(move |action| match action {
                     TrayAction::ShowWindow => {
                         core_for_tray.wake_window_show();
@@ -116,6 +118,15 @@ pub fn run_app(instance_guard: SingleInstanceGuard) -> Result<(), String> {
                     }
                     TrayAction::SelectStrategy(file_name) => {
                         core_for_tray.spawn_select_strategy(file_name, true);
+                    }
+                    TrayAction::ToggleTgProxy => {
+                        core_for_tray.spawn_toggle_tg_proxy_from_tray();
+                    }
+                    TrayAction::OpenTgProxyLink => {
+                        if let Err(err) = core_for_tray.open_tg_proxy_in_telegram() {
+                            core_for_tray.wake_window_show();
+                            let _ = err;
+                        }
                     }
                     TrayAction::Exit => {
                         core_for_tray.request_graceful_exit();

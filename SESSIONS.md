@@ -110,3 +110,17 @@
   - Обновлены `CHANGELOG.md` (`## Не выпущено`) и `SESSIONS.md`.
 - Осталось / next steps:
   - Изменения войдут в следующий релиз при команде пользователя (на странице GitHub уже видны в `README.md`).
+
+## 2026-12-28 — Встроенный нативный Telegram Proxy (MTProto → WS / CF / H2 / Worker / TCP)
+- Сделано:
+  - Изучен `Flowseal/tg-ws-proxy` (`v1.12.0`, MIT) и реализован нативный аналог на Rust прямо внутри `zapret-ui.exe` (+0.28 MiB к установщику, 0 сторонних `.exe` / Python / новых DLL):
+    - `src/tg_proxy/crypto.rs`: obfuscated2 handshake (`abridged`, `intermediate`, `secure`/`dd`), `generate_relay_init`, раздельный `CryptoCtx` (`into_halves`), `MsgSplitter`, обрезка/добавление padding для H2.
+    - `src/tg_proxy/ws.rs`: асинхронный `RawWebSocket` поверх TCP/TLS (`tokio-rustls` + `rustls` + `webpki-roots`), безопасный Domain Fronting (`FrontingCertVerifier` проверяет сертификат на настоящий домен Telegram), фрагментация, PING/PONG и корректный CLOSE.
+    - `src/tg_proxy/transport.rs`: `WsPool` с предпрогревом и автопереключением fronting, декодер и автообновление 20 доменов `DcBalancer`, `CfConnector` с cooldown, HTTP/2-мост `try_bridge_cf_h2` (`/api`), `connect_cf_worker`, `TcpBackoff`, двусторонние перешифровывающие мосты WS/TCP.
+    - `src/tg_proxy/mod.rs`: `TgProxyConfig` (`port`, `secret`, `auto_start`, `dc_redirects`, `enable_cf_proxy`, `enable_h2_media`, `cf_user_domains`, `cf_worker_domains`), `TgProxyManager`, `build_tg_proxy_link`, `open_tg_proxy_link` (`ShellExecuteW`).
+  - Интегрировано в `src/config.rs` (обратная совместимость), `src/lists.rs` (пресет `CF Worker`), `src/backend.rs` (`AppCore` + `tg_proxy_op_lock`), `src/tray.rs` («Включить/Отключить TG Proxy» и «Открыть прокси в Telegram»), `src/lib.rs`.
+  - Обновлён UI: новая вкладка `src/ui/telegram.rs` (управление, статистика, настройки, сворачиваемый лог), векторная иконка `TabIcon::Telegram` (5 вкладок в шапке), компактная строка статуса Telegram Proxy на «Главной» (`src/ui/home.rs`).
+  - Обновлены `CHANGELOG.md` (`## Не выпущено`) и `README.md`.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**32/32**, добавлены 6 новых тестов `tg_proxy`), `dumpbin /DEPENDENTS` (только системные DLL Windows, 0 `WebView2`/`msedge`/`VCRUNTIME140.dll`), сборка NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.18 MiB**). Скриншоты не переснимались, т.к. у пользователя запущен `zapret-ui.exe` (PID `29816`).
+- Осталось / next steps:
+  - Визуально проверить 5 вкладок и новую вкладку «Telegram» после закрытия запущенного `zapret-ui.exe`, протестировать живое подключение Telegram Desktop (`tg://proxy`), и по команде пользователя выпустить релиз (например, `v0.7.0`).

@@ -692,6 +692,7 @@ pub fn paint_folder_icon(ui: &mut Ui, color: Color32) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabIcon {
     Home,
+    Telegram,
     Filters,
     Lists,
     Tools,
@@ -709,6 +710,15 @@ fn paint_tab_icon(painter: &Painter, center: Pos2, icon: TabIcon, color: Color32
             let start = -PI * 0.5 + 0.68;
             let end = start + TAU - 1.36;
             paint_arc(painter, center, 4.6, start, end, 1.3, color, 20);
+        }
+        TabIcon::Telegram => {
+            // Векторный бумажный самолётик
+            let tip = Pos2::new(center.x + 5.2, center.y - 4.0);
+            let left = Pos2::new(center.x - 5.2, center.y + 0.2);
+            let tail = Pos2::new(center.x + 1.8, center.y + 4.4);
+            let fold = Pos2::new(center.x - 0.8, center.y + 1.3);
+            painter.add(Shape::closed_line(vec![tip, tail, fold, left], Stroke::new(1.2, color)));
+            painter.line_segment([tip, fold], Stroke::new(1.1, color));
         }
         TabIcon::Filters => {
             // Три горизонтальных ползунка
@@ -790,9 +800,9 @@ pub fn nav_tab_button(
         painter.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
     }
 
-    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(11.8), text_c);
-    let icon_w = 12.0;
-    let gap = 5.5;
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(10.8), text_c);
+    let icon_w = 10.5;
+    let gap = 3.5;
     let total_w = icon_w + gap + galley.size().x;
     let start_x = rect.center().x - total_w * 0.5;
     let icon_center = Pos2::new(start_x + icon_w * 0.5, rect.center().y);
@@ -804,13 +814,13 @@ pub fn nav_tab_button(
     );
 
     if let Some(bc) = badge_color {
-        let dot_pos = Pos2::new(rect.right() - 8.0, rect.top() + 7.5);
+        let dot_pos = Pos2::new(rect.right() - 6.0, rect.top() + 6.5);
         painter.circle_filled(
             dot_pos,
-            4.2,
+            3.8,
             Color32::from_rgba_unmultiplied(bc.r(), bc.g(), bc.b(), 68),
         );
-        painter.circle_filled(dot_pos, 2.7, bc);
+        painter.circle_filled(dot_pos, 2.4, bc);
     }
 
     resp

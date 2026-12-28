@@ -9,6 +9,7 @@
 - **Полная независимость от Microsoft Edge** — нативный интерфейс на Rust (`egui`/`eframe` + DirectX 12 / WARP), без `WebView2` и фоновых процессов `msedgewebview2.exe`.
 - **Автоматический запуск от имени администратора и автозапуск с Windows без UAC** — в `.exe` вшит Windows UAC-манифест `requireAdministrator` (с запасным авто-повышением через `runas` и кнопкой перезапуска от админа в интерфейсе). Во вкладке «Сервис» → «Приложение и автозапуск» можно включить тихий автозапуск с Windows через Планировщик задач (`HighestAvailable`), старт свёрнутым в трей, автовключение обхода и автовосстановление обхода после сна ПК или обрыва связи.
 - **Защита от повторного запуска** — повторное открытие ярлыка выводит на экран уже запущенное (или свёрнутое в трей) окно вместо создания второй копии.
+- **Встроенный локальный Telegram Proxy** — нативный Rust-модуль (без Python и сторонних `.exe`, по протоколу MIT-проекта `Flowseal/tg-ws-proxy`): локальный MTProto-прокси на `127.0.0.1:1443` с переключением маршрутов `WebSocket (TLS / Domain Fronting)` → `Cloudflare Worker` → `Cloudflare Proxy (HTTP/2 медиа и WS)` → `Direct TCP`, подключением в 1 клик через `tg://proxy`, живой статистикой и логом.
 - **Работа из коробки** — в установщик вшиты 24 актуальные стратегии `zapret-discord-youtube v2.0.0` (`winws2.exe`, `WinDivert64.sys`, `lua/`, `lists/`), автоматически синхронизируемые в безопасный ASCII-путь в `%LOCALAPPDATA%`.
 - **Автоподбор лучшей стратегии** — автоматический прогон всех стратегий с проверкой Discord, YouTube и YouTube Media (`ytimg`), живым прогресс-баром, применением самой быстрой рабочей стратегии и сохранением пингов всех рабочих вариантов в списке стратегий и меню трея.
 - **Живой статус сервисов** — проверка доступности и задержки (мс) Discord и YouTube.
@@ -55,3 +56,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\sign-release.ps1
 
 - [bol-van/zapret](https://github.com/bol-van/zapret) — оригинальное ядро обхода DPI (`winws2`).
 - [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) — готовые стратегии, Lua-скрипты и списки для Discord и YouTube.
+- [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) — протокол и архитектура локального MTProto → WebSocket / CF Proxy (MIT).

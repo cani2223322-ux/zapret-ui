@@ -1,3 +1,4 @@
+use crate::tg_proxy::TgProxyConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,6 +30,8 @@ pub struct AppConfig {
     pub auto_recover_bypass: bool,
     #[serde(default)]
     pub last_autotest_results: BTreeMap<String, StrategyAutotestScore>,
+    #[serde(default)]
+    pub tg_proxy: TgProxyConfig,
 }
 
 impl Default for AppConfig {
@@ -41,6 +44,7 @@ impl Default for AppConfig {
             start_minimized: false,
             auto_recover_bypass: false,
             last_autotest_results: BTreeMap::new(),
+            tg_proxy: TgProxyConfig::default(),
         }
     }
 }
@@ -185,6 +189,16 @@ mod tests {
             start_minimized: true,
             auto_recover_bypass: true,
             last_autotest_results: results,
+            tg_proxy: TgProxyConfig {
+                port: 1555,
+                secret: "0102030405060708090a0b0c0d0e0f10".to_string(),
+                auto_start: true,
+                dc_redirects: vec!["4:149.154.167.220".to_string()],
+                enable_cf_proxy: true,
+                enable_h2_media: false,
+                cf_user_domains: vec!["example.com".to_string()],
+                cf_worker_domains: vec!["w.workers.dev".to_string()],
+            },
         };
 
         save_config(&cfg_path, &original).expect("config should save");
@@ -209,6 +223,10 @@ mod tests {
         assert!(!parsed.start_minimized);
         assert!(!parsed.auto_recover_bypass);
         assert!(parsed.last_autotest_results.is_empty());
+        assert_eq!(parsed.tg_proxy.port, 1443);
+        assert!(parsed.tg_proxy.enable_cf_proxy);
+        assert!(parsed.tg_proxy.enable_h2_media);
+        assert!(!parsed.tg_proxy.auto_start);
     }
 
     #[test]

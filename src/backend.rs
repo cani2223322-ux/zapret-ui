@@ -17,6 +17,7 @@ use crate::lists::{
 use crate::probe::{self, CustomSiteCheck, ServicesProbeResult};
 use crate::process::{start_process, ProcessExitCallback, ProcessManager, ProcessStatus};
 use crate::strategy::{parse_strategy_bat, scan_strategies, StrategyItem};
+use crate::tg_proxy::{build_tg_proxy_link, open_tg_proxy_link, TgProxyConfig, TgProxyManager, TgProxyStatus};
 use crate::tools::{
     apply_diagnostic_fix, check_app_update, check_zapret_update, clear_discord_cache,
     download_app_installer, read_local_zapret_version, run_diagnostics, update_ipset_from_github,
@@ -47,6 +48,8 @@ pub struct InitialSnapshot {
     pub selected_strategy: Option<String>,
     pub process: ProcessStatus,
     pub dir_error: Option<String>,
+    pub tg_proxy_config: TgProxyConfig,
+    pub tg_proxy_status: TgProxyStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +137,8 @@ pub enum UiEvent {
     },
     AppUpdateInstallResult(Result<ActionResult, String>),
     AutostartUpdated(Result<bool, String>),
+    TgProxyChanged(TgProxyStatus),
+    TgProxyConfigSaved(Result<(TgProxyConfig, TgProxyStatus), String>),
     RequestShowWindow,
     RequestExit,
 }
@@ -144,12 +149,14 @@ pub struct AppCore {
     pub bundled_dir: Option<PathBuf>,
     pub config: Arc<Mutex<AppConfig>>,
     pub process: Arc<Mutex<ProcessManager>>,
+    pub tg_proxy: Arc<TgProxyManager>,
     pub autotest: AutotestController,
     pub force_exit: AtomicBool,
     pub window_visible: Arc<AtomicBool>,
     pub window_minimized: Arc<AtomicBool>,
     pub is_admin: bool,
     process_op_lock: Arc<tokio::sync::Mutex<()>>,
+    tg_proxy_op_lock: Arc<tokio::sync::Mutex<()>>,
     ui_tx: mpsc::Sender<UiEvent>,
     egui_ctx: OnceLock<egui::Context>,
     tray: OnceLock<TrayController>,
@@ -166,6 +173,9 @@ impl AppCore {
         let cfg_dir = app_config_dir();
         let config_path = cfg_dir.join("config.json");
         let mut loaded = load_config(&config_path);
+        if loaded.tg_proxy.ensure_secret() {
+            let _ = save_config(&config_path, &loaded);
+        }
         let bundled_dir = ensure_bundled_ready().ok();
         let _ = resolve_active_dir(&mut loaded, bundled_dir.as_deref(), &config_path);
 
@@ -177,12 +187,14 @@ impl AppCore {
             bundled_dir,
             config: Arc::new(Mutex::new(loaded)),
             process: Arc::new(Mutex::new(ProcessManager::default())),
+            tg_proxy: Arc::new(TgProxyManager::default()),
             autotest: AutotestController::default(),
             force_exit: AtomicBool::new(false),
             window_visible: Arc::new(AtomicBool::new(true)),
             window_minimized: Arc::new(AtomicBool::new(false)),
             is_admin: admin::is_elevated(),
             process_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            tg_proxy_op_lock: Arc::new(tokio::sync::Mutex::new(())),
             ui_tx,
             egui_ctx: OnceLock::new(),
             tray: OnceLock::new(),
@@ -228,6 +240,7 @@ impl AppCore {
     pub fn shutdown_on_exit(&self) {
         self.force_exit.store(true, Ordering::SeqCst);
         self.autotest.cancel.store(true, Ordering::SeqCst);
+        self.tg_proxy.stop_sync();
         if let Ok(mut guard) = self.process.lock() {
             guard.stop();
         }
@@ -271,6 +284,11 @@ impl AppCore {
         let start_minimized = cfg.start_minimized;
         let auto_recover_bypass = cfg.auto_recover_bypass;
         let autotest_results = cfg.last_autotest_results.clone();
+        let mut tg_proxy_config = cfg.tg_proxy.clone();
+        if tg_proxy_config.ensure_secret() {
+            cfg.tg_proxy = tg_proxy_config.clone();
+            let _ = save_config(&self.config_path, &cfg);
+        }
         drop(cfg);
 
         let local_version = resolved_dir
@@ -278,6 +296,11 @@ impl AppCore {
             .map(read_local_zapret_version)
             .unwrap_or_else(|| BUNDLED_VERSION.to_string());
         let process = self.process.lock().unwrap().status();
+        let mut tg_proxy_status = self.tg_proxy.status();
+        if tg_proxy_status.link.is_empty() {
+            tg_proxy_status.port = tg_proxy_config.port;
+            tg_proxy_status.link = build_tg_proxy_link(tg_proxy_config.port, &tg_proxy_config.secret);
+        }
 
         InitialSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -297,6 +320,8 @@ impl AppCore {
             selected_strategy,
             process,
             dir_error,
+            tg_proxy_config,
+            tg_proxy_status,
         }
     }
 
@@ -337,7 +362,92 @@ impl AppCore {
             .current_effective_dir()
             .and_then(|d| scan_strategies(&d).ok())
             .unwrap_or_default();
-        tray.refresh(visual_state, strategies, selected_strategy, autotest_results);
+        let tg_running = self.tg_proxy.is_running();
+        tray.refresh(
+            visual_state,
+            strategies,
+            selected_strategy,
+            autotest_results,
+            tg_running,
+        );
+    }
+
+    pub fn tg_proxy_status_snapshot(&self) -> TgProxyStatus {
+        let mut st = self.tg_proxy.status();
+        if st.link.is_empty() {
+            let cfg = self.config.lock().unwrap().tg_proxy.clone();
+            st.port = cfg.port;
+            st.link = build_tg_proxy_link(cfg.port, &cfg.secret);
+        }
+        st
+    }
+
+    pub fn tg_proxy_logs_snapshot(&self) -> String {
+        self.tg_proxy.recent_logs()
+    }
+
+    pub fn clear_tg_proxy_logs(&self) {
+        self.tg_proxy.clear_logs();
+    }
+
+    pub fn open_tg_proxy_in_telegram(&self) -> Result<(), String> {
+        let cfg = self.config.lock().unwrap().tg_proxy.clone();
+        let link = build_tg_proxy_link(cfg.port, &cfg.secret);
+        open_tg_proxy_link(&link)
+    }
+
+    pub fn spawn_toggle_tg_proxy(self: &Arc<Self>, enable: bool) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _op = core.tg_proxy_op_lock.lock().await;
+            let status = if enable {
+                let cfg = core.config.lock().unwrap().tg_proxy.clone();
+                core.tg_proxy.start_async(cfg).await
+            } else {
+                core.tg_proxy.stop_async().await
+            };
+            core.sync_tray();
+            core.emit(UiEvent::TgProxyChanged(status));
+        });
+    }
+
+    pub fn spawn_toggle_tg_proxy_from_tray(self: &Arc<Self>) {
+        let running = self.tg_proxy.is_running();
+        self.spawn_toggle_tg_proxy(!running);
+    }
+
+    pub fn spawn_restart_tg_proxy(self: &Arc<Self>) {
+        self.spawn_toggle_tg_proxy(true);
+    }
+
+    pub fn spawn_save_tg_proxy_config(self: &Arc<Self>, mut next_cfg: TgProxyConfig) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _op = core.tg_proxy_op_lock.lock().await;
+            next_cfg.ensure_secret();
+            if let Err(err) = next_cfg.validate() {
+                core.emit(UiEvent::TgProxyConfigSaved(Err(err)));
+                return;
+            }
+            {
+                let mut cfg = core.config.lock().unwrap();
+                cfg.tg_proxy = next_cfg.clone();
+                if let Err(err) = save_config(&core.config_path, &cfg) {
+                    core.emit(UiEvent::TgProxyConfigSaved(Err(err)));
+                    return;
+                }
+            }
+            let status = if core.tg_proxy.is_running() {
+                core.tg_proxy.start_async(next_cfg.clone()).await
+            } else {
+                let mut st = core.tg_proxy.status();
+                st.port = next_cfg.port;
+                st.link = build_tg_proxy_link(next_cfg.port, &next_cfg.secret);
+                st
+            };
+            core.sync_tray();
+            core.emit(UiEvent::TgProxyConfigSaved(Ok((next_cfg, status))));
+        });
     }
 
     fn verify_launch_integrity(&self, zapret_dir: &Path) -> Result<(), String> {

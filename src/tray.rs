@@ -49,6 +49,8 @@ pub enum TrayAction {
     RestartBypass,
     ToggleAutotest,
     SelectStrategy(String),
+    ToggleTgProxy,
+    OpenTgProxyLink,
     Exit,
 }
 
@@ -58,6 +60,7 @@ enum TrayCommand {
         strategies: Vec<StrategyItem>,
         selected_strategy: Option<String>,
         scores: BTreeMap<String, StrategyAutotestScore>,
+        tg_proxy_running: bool,
     },
     Shutdown,
 }
@@ -117,6 +120,7 @@ impl TrayController {
         strategies: &[StrategyItem],
         selected_strategy: Option<&str>,
         scores: &BTreeMap<String, StrategyAutotestScore>,
+        tg_proxy_running: bool,
         on_action: Arc<dyn Fn(TrayAction) + Send + Sync + 'static>,
     ) -> Result<Self, String> {
         #[cfg(windows)]
@@ -149,6 +153,7 @@ impl TrayController {
                     &init_strategies,
                     init_selected.as_deref(),
                     &init_scores,
+                    tg_proxy_running,
                 ) {
                     Ok(m) => m,
                     Err(e) => {
@@ -199,6 +204,10 @@ impl TrayController {
                         on_menu(TrayAction::RestartBypass);
                     } else if id == "tray_autotest" {
                         on_menu(TrayAction::ToggleAutotest);
+                    } else if id == "tray_tg_toggle" {
+                        on_menu(TrayAction::ToggleTgProxy);
+                    } else if id == "tray_tg_open" {
+                        on_menu(TrayAction::OpenTgProxyLink);
                     } else if id == "tray_quit" {
                         on_menu(TrayAction::Exit);
                     } else if let Some(file_name) = id.strip_prefix("strat::") {
@@ -230,6 +239,7 @@ impl TrayController {
                                     strategies,
                                     selected_strategy,
                                     scores,
+                                    tg_proxy_running,
                                 } => {
                                     if next_state != last_state {
                                         last_state = next_state;
@@ -242,6 +252,7 @@ impl TrayController {
                                         &strategies,
                                         selected_strategy.as_deref(),
                                         &scores,
+                                        tg_proxy_running,
                                     ) {
                                         tray.set_menu(Some(Box::new(menu)));
                                     }
@@ -288,6 +299,7 @@ impl TrayController {
                                 strategies,
                                 selected_strategy,
                                 scores,
+                                tg_proxy_running,
                             } => {
                                 if next_state != last_state {
                                     last_state = next_state;
@@ -300,6 +312,7 @@ impl TrayController {
                                     &strategies,
                                     selected_strategy.as_deref(),
                                     &scores,
+                                    tg_proxy_running,
                                 ) {
                                     tray.set_menu(Some(Box::new(menu)));
                                 }
@@ -335,12 +348,14 @@ impl TrayController {
         strategies: Vec<StrategyItem>,
         selected_strategy: Option<String>,
         scores: BTreeMap<String, StrategyAutotestScore>,
+        tg_proxy_running: bool,
     ) {
         let _ = self.tx.send(TrayCommand::Refresh {
             state,
             strategies,
             selected_strategy,
             scores,
+            tg_proxy_running,
         });
         #[cfg(windows)]
         self.wake_event.signal();
@@ -468,6 +483,7 @@ fn build_tray_menu(
     strategies: &[StrategyItem],
     selected_strategy: Option<&str>,
     scores: &BTreeMap<String, StrategyAutotestScore>,
+    tg_proxy_running: bool,
 ) -> Result<Menu, String> {
     let menu = Menu::new();
 
@@ -546,6 +562,21 @@ fn build_tray_menu(
     }
 
     let sep2 = PredefinedMenuItem::separator();
+    let tg_toggle_label = if tg_proxy_running {
+        "Отключить TG Proxy"
+    } else {
+        "Включить TG Proxy"
+    };
+    let tg_toggle_item =
+        MenuItem::with_id(MenuId::new("tray_tg_toggle"), tg_toggle_label, true, None);
+    let tg_open_item = MenuItem::with_id(
+        MenuId::new("tray_tg_open"),
+        "Открыть прокси в Telegram",
+        tg_proxy_running,
+        None,
+    );
+
+    let sep3 = PredefinedMenuItem::separator();
     let quit_item = MenuItem::with_id(MenuId::new("tray_quit"), "Выход", true, None);
 
     menu.append_items(&[
@@ -558,6 +589,9 @@ fn build_tray_menu(
         &sep1,
         &submenu,
         &sep2,
+        &tg_toggle_item,
+        &tg_open_item,
+        &sep3,
         &quit_item,
     ])
     .map_err(|e| format!("Ошибка сборки меню трея: {e}"))?;

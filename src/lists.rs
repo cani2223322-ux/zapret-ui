@@ -43,6 +43,11 @@ pub const DOMAIN_PRESETS: &[DomainPreset] = &[
         label: "Spotify",
         domains: &["spotify.com", "scdn.co", "spoti.fi"],
     },
+    DomainPreset {
+        id: "cloudflare",
+        label: "CF Worker",
+        domains: &["cloudflare.com", "cloudflare.dev", "workers.dev"],
+    },
 ];
 
 #[derive(Debug, Clone)]
