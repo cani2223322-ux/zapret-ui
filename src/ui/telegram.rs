@@ -1,11 +1,11 @@
 use crate::tg_proxy::{
-    crypto::normalize_secret_hex, format_bytes, generate_random_secret_hex,
+    crypto::normalize_secret_hex, detect_lan_ipv4, format_bytes, generate_random_secret_hex,
     transport::parse_domain_list_strict, TgProxyConfig,
 };
 use crate::ui::theme::{
-    action_button, glass_card_full, pill_badge, segmented_control, toggle_switch, BtnKind,
-    ACCENT_ACTIVE_BRIGHT, ACCENT_AMBER, ACCENT_MINT, ACCENT_ROSE, ACCENT_SKY, CARD_BORDER,
-    INPUT_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    action_button, glass_card_full, pill_badge, segmented_control, status_dot, toggle_switch,
+    BtnKind, ACCENT_ACTIVE_BRIGHT, ACCENT_AMBER, ACCENT_ERROR, ACCENT_MINT, ACCENT_ROSE,
+    ACCENT_SKY, CARD_BORDER, INPUT_BG, MODAL_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::ui::ZapretApp;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
@@ -77,13 +77,15 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                             );
                             pill_badge(ui, badge_text, badge_bg, badge_border, badge_fg);
                         });
+                        let addr_label = if app.tg_proxy_status.allow_lan {
+                            format!("0.0.0.0:{} (LAN)", app.tg_proxy_status.port)
+                        } else {
+                            format!("127.0.0.1:{}", app.tg_proxy_status.port)
+                        };
                         ui.label(
-                            RichText::new(format!(
-                                "127.0.0.1:{} • MTProto -> WS / CF / H2",
-                                app.tg_proxy_status.port
-                            ))
-                            .size(11.0)
-                            .color(TEXT_SECONDARY),
+                            RichText::new(format!("{addr_label} • MTProto -> WS / CF / H2"))
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
                         );
                     });
 
@@ -128,6 +130,24 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         ui.ctx().copy_text(link);
                         app.show_toast("Ссылка tg://proxy скопирована", false);
                     }
+                    if action_button(ui, "QR (телефон)", BtnKind::Normal, true)
+                        .on_hover_text("Показать QR-код для подключения Telegram на телефоне по Wi-Fi")
+                        .clicked()
+                    {
+                        app.tg_show_qr_modal = true;
+                    }
+                    let probe_lbl = if app.tg_probing_routes {
+                        "Проверка..."
+                    } else {
+                        "Проверить маршруты"
+                    };
+                    if action_button(ui, probe_lbl, BtnKind::Normal, !app.tg_probing_routes)
+                        .on_hover_text("Быстро проверить Direct WS, Domain Fronting, CF Proxy и CF Worker")
+                        .clicked()
+                    {
+                        app.tg_probing_routes = true;
+                        app.core.spawn_probe_tg_routes();
+                    }
                     if is_running
                         && action_button(ui, "Перезапустить", BtnKind::Normal, !app.tg_proxy_busy)
                             .clicked()
@@ -137,6 +157,93 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         app.core.spawn_restart_tg_proxy();
                     }
                 });
+
+                if let Some(report) = app.tg_route_report.clone() {
+                    ui.add_space(7.0);
+                    let rw = ui.available_width();
+                    Frame::new()
+                        .fill(INPUT_BG)
+                        .stroke(Stroke::new(1.0, CARD_BORDER))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.set_width((rw - 18.0).max(120.0));
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&report.summary)
+                                        .size(10.8)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("×")
+                                                        .size(13.0)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.tg_route_report = None;
+                                        }
+                                    },
+                                );
+                            });
+                            for item in &report.items {
+                                let dot_c = match item.status.as_str() {
+                                    "ok" => ACCENT_ACTIVE_BRIGHT,
+                                    "fail" => ACCENT_ERROR,
+                                    _ => TEXT_MUTED,
+                                };
+                                let right_txt = if let Some(ms) = item.latency_ms {
+                                    format!("{ms} мс")
+                                } else if item.status == "skipped" {
+                                    "—".to_string()
+                                } else {
+                                    "Ошибка".to_string()
+                                };
+                                let right_c = match item.status.as_str() {
+                                    "ok" => ACCENT_MINT,
+                                    "fail" => ACCENT_ROSE,
+                                    _ => TEXT_MUTED,
+                                };
+                                let row = ui.horizontal(|ui| {
+                                    status_dot(ui, dot_c, 6.0);
+                                    ui.label(
+                                        RichText::new(&item.name)
+                                            .size(10.8)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(&item.detail)
+                                            .size(10.4)
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(right_txt)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(right_c),
+                                            );
+                                        },
+                                    );
+                                });
+                                if let Some(ref note) = item.note {
+                                    row.response.on_hover_text(note);
+                                }
+                            }
+                        });
+                }
 
                 if is_running || app.tg_proxy_status.total_connections > 0 {
                     ui.add_space(7.0);
@@ -148,6 +255,28 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         .inner_margin(Margin::symmetric(9, 6))
                         .show(ui, |ui| {
                             ui.set_width((w - 18.0).max(120.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Статистика")
+                                        .size(9.8)
+                                        .strong()
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(ui, "Сброс", BtnKind::Normal, true)
+                                            .on_hover_text("Сбросить счётчики трафика и сессий без перезапуска")
+                                            .clicked()
+                                        {
+                                            app.tg_proxy_status = app.core.reset_tg_proxy_stats();
+                                            app.tg_status_last_refresh = Instant::now();
+                                            app.show_toast("Статистика TG Proxy сброшена", false);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
                             ui.columns(3, |cols| {
                                 stat_cell(
                                     &mut cols[0],
@@ -235,6 +364,37 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             toggle_switch(ui, &mut app.tg_auto_start, true);
+                        });
+                    });
+                }
+
+                ui.add_space(6.0);
+
+                // Доступ из локальной сети (LAN для телефона)
+                {
+                    let total_w = ui.available_width();
+                    let text_w = (total_w - 52.0).max(120.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new("Доступ из локальной сети (LAN)")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new("Слушать 0.0.0.0 для подключения телефона по Wi-Fi")
+                                        .size(10.8)
+                                        .color(TEXT_SECONDARY),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            toggle_switch(ui, &mut app.tg_allow_lan, true);
                         });
                     });
                 }
@@ -393,6 +553,7 @@ pub fn render_telegram_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         {
                             let cfg = app.tg_proxy_config.clone();
                             app.tg_auto_start = cfg.auto_start;
+                            app.tg_allow_lan = cfg.allow_lan;
                             app.tg_port_input = cfg.port.to_string();
                             app.tg_secret_input = cfg.secret;
                             app.tg_dc_mode = dc_mode_from_redirects(&cfg.dc_redirects).to_string();
@@ -573,7 +734,253 @@ fn build_config_from_ui(app: &ZapretApp) -> Result<TgProxyConfig, String> {
         enable_h2_media: app.tg_h2_media,
         cf_user_domains: user_domains,
         cf_worker_domains: worker_domains,
+        allow_lan: app.tg_allow_lan,
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+pub fn render_tg_qr_modal(app: &mut ZapretApp, ctx: &egui::Context) {
+    if !app.tg_show_qr_modal {
+        return;
+    }
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.tg_show_qr_modal = false;
+        return;
+    }
+
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("tg_qr_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let resp = ui.allocate_response(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 9, 14, 198));
+            if resp.clicked() {
+                app.tg_show_qr_modal = false;
+            }
+        });
+
+    egui::Window::new("QR-код Telegram Proxy")
+        .id(egui::Id::unique("tg_qr_modal_window"))
+        .order(egui::Order::Tooltip)
+        .collapsible(false)
+        .resizable(false)
+        .title_bar(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(348.0, 0.0))
+        .frame(
+            Frame::new()
+                .fill(MODAL_BG)
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                ))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Подключить телефон по Wi-Fi")
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("Наведите камеру телефона на QR-код")
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("×").size(16.0).color(TEXT_SECONDARY))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        app.tg_show_qr_modal = false;
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            if !app.tg_proxy_config.allow_lan {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 24))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(245, 158, 11, 88),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Включите «Доступ из локальной сети (LAN)» в настройках прокси и нажмите «Сохранить», чтобы телефон смог подключиться к этому ПК.",
+                                )
+                                .size(11.2)
+                                .color(ACCENT_AMBER),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
+                        app.tg_show_qr_modal = false;
+                    }
+                });
+                return;
+            }
+
+            let lan_ip = app.tg_proxy_status.lan_ip.clone().or_else(detect_lan_ipv4);
+            let port = app.tg_proxy_config.port;
+            let secret = app.tg_proxy_config.secret.clone();
+            let lan_link = lan_ip
+                .as_deref()
+                .map(|ip| crate::tg_proxy::build_tg_proxy_link_for_host(ip, port, &secret));
+
+            let (Some(ip), Some(link)) = (lan_ip, lan_link) else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Не удалось определить локальный IPv4-адрес ПК. Проверьте подключение к Wi-Fi / LAN.",
+                        )
+                        .size(11.2)
+                        .color(ACCENT_ROSE),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
+                        app.tg_show_qr_modal = false;
+                    }
+                });
+                return;
+            };
+
+            ui.vertical_centered(|ui| {
+                match qrcode::QrCode::with_error_correction_level(
+                    link.as_bytes(),
+                    qrcode::EcLevel::M,
+                ) {
+                    Ok(code) => {
+                        let width = code.width();
+                        let quiet = 3usize;
+                        let total_mods = (width + quiet * 2) as f32;
+                        let px_size = 200.0;
+                        let cell = px_size / total_mods;
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(px_size), egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
+                        for y in 0..width {
+                            for x in 0..width {
+                                if code[(x, y)] == qrcode::Color::Dark {
+                                    let min = egui::Pos2::new(
+                                        rect.left() + (x + quiet) as f32 * cell,
+                                        rect.top() + (y + quiet) as f32 * cell,
+                                    );
+                                    let mrect =
+                                        egui::Rect::from_min_size(min, Vec2::splat(cell + 0.35));
+                                    painter.rect_filled(mrect, 0.0, Color32::from_rgb(15, 23, 42));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ui.label(
+                            RichText::new(format!("Ошибка QR: {e}"))
+                                .size(11.0)
+                                .color(ACCENT_ROSE),
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!("{ip}:{port}"))
+                        .monospace()
+                        .size(12.0)
+                        .strong()
+                        .color(ACCENT_MINT),
+                );
+            });
+            ui.add_space(4.0);
+            let box_w = ui.available_width();
+            Frame::new()
+                .fill(INPUT_BG)
+                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width((box_w - 16.0).max(120.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&link)
+                                .monospace()
+                                .size(9.8)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if action_button(ui, "Копировать ссылку", BtnKind::Accent, true).clicked() {
+                    ui.ctx().copy_text(link.clone());
+                    app.show_toast("LAN-ссылка tg://proxy скопирована", false);
+                }
+                let fw_lbl = if app.tg_firewall_busy {
+                    "Настройка..."
+                } else {
+                    "Открыть порт в Firewall"
+                };
+                if action_button(
+                    ui,
+                    fw_lbl,
+                    BtnKind::Normal,
+                    !app.tg_firewall_busy && app.is_admin,
+                )
+                .on_hover_text(if app.is_admin {
+                    "Добавить разрешающее правило TCP для частной сети Windows"
+                } else {
+                    "Требуются права администратора"
+                })
+                .clicked()
+                {
+                    app.tg_firewall_busy = true;
+                    app.core.spawn_open_tg_firewall(port);
+                }
+            });
+
+            if app.tg_proxy_status.state != "running" {
+                ui.add_space(5.0);
+                ui.label(
+                    RichText::new("Не забудьте включить TG Proxy, чтобы телефон смог подключиться.")
+                        .size(10.5)
+                        .color(ACCENT_AMBER),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if action_button(ui, "Закрыть", BtnKind::Normal, true).clicked() {
+                    app.tg_show_qr_modal = false;
+                }
+            });
+        });
 }

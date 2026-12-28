@@ -1348,6 +1348,253 @@ pub async fn bridge_tcp_reencrypt(
     let _ = clt_writer.shutdown().await;
 }
 
+#[derive(Debug, Clone)]
+pub struct TgRouteProbeItem {
+    pub name: String,
+    pub detail: String,
+    pub status: String, // "ok" | "fail" | "skipped"
+    pub latency_ms: Option<u64>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TgRouteProbeReport {
+    pub items: Vec<TgRouteProbeItem>,
+    pub summary: String,
+}
+
+/// Быстро проверяет доступность и задержку всех 4 маршрутов Telegram Proxy у текущего провайдера.
+pub async fn probe_tg_routes(cfg: crate::tg_proxy::TgProxyConfig) -> TgRouteProbeReport {
+    let redirects = parse_dc_redirects(&cfg.dc_redirects).unwrap_or_default();
+    let first_redirect = redirects
+        .get(&4)
+        .map(|ip| (4u16, ip.clone()))
+        .or_else(|| redirects.get(&2).map(|ip| (2u16, ip.clone())))
+        .or_else(|| redirects.iter().next().map(|(&dc, ip)| (dc, ip.clone())));
+
+    let direct_target = first_redirect.clone();
+    let fronting_target = first_redirect;
+
+    let direct_fut = async move {
+        let Some((dc, ip)) = direct_target else {
+            return TgRouteProbeItem {
+                name: "Direct WS".to_string(),
+                detail: "Редирект выключен".to_string(),
+                status: "skipped".to_string(),
+                latency_ms: None,
+                note: None,
+            };
+        };
+        let host = format!("kws{dc}.web.telegram.org");
+        let started = Instant::now();
+        match RawWebSocket::connect(&ip, &host, WS_PATH, None, true, Duration::from_secs(5)).await {
+            Ok(ws) => {
+                let ms = started.elapsed().as_millis().max(1) as u64;
+                ws.close().await;
+                TgRouteProbeItem {
+                    name: "Direct WS".to_string(),
+                    detail: format!("DC{dc} ({ip})"),
+                    status: "ok".to_string(),
+                    latency_ms: Some(ms),
+                    note: None,
+                }
+            }
+            Err(err) => TgRouteProbeItem {
+                name: "Direct WS".to_string(),
+                detail: format!("DC{dc} ({ip})"),
+                status: "fail".to_string(),
+                latency_ms: None,
+                note: Some(err.to_string()),
+            },
+        }
+    };
+
+    let fronting_fut = async move {
+        let Some((dc, ip)) = fronting_target else {
+            return TgRouteProbeItem {
+                name: "Domain Fronting".to_string(),
+                detail: "Редирект выключен".to_string(),
+                status: "skipped".to_string(),
+                latency_ms: None,
+                note: None,
+            };
+        };
+        let host = format!("kws{dc}.web.telegram.org");
+        let started = Instant::now();
+        match RawWebSocket::connect(
+            &ip,
+            &host,
+            WS_PATH,
+            Some("sprinthost.ru"),
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(ws) => {
+                let ms = started.elapsed().as_millis().max(1) as u64;
+                ws.close().await;
+                TgRouteProbeItem {
+                    name: "Domain Fronting".to_string(),
+                    detail: format!("DC{dc} • SNI sprinthost.ru"),
+                    status: "ok".to_string(),
+                    latency_ms: Some(ms),
+                    note: None,
+                }
+            }
+            Err(err) => TgRouteProbeItem {
+                name: "Domain Fronting".to_string(),
+                detail: format!("DC{dc} • SNI sprinthost.ru"),
+                status: "fail".to_string(),
+                latency_ms: None,
+                note: Some(err.to_string()),
+            },
+        }
+    };
+
+    let cf_enabled = cfg.enable_cf_proxy;
+    let cf_user = normalize_domain_list(&cfg.cf_user_domains);
+    let cf_fut = async move {
+        if !cf_enabled {
+            return TgRouteProbeItem {
+                name: "CF Proxy".to_string(),
+                detail: "Отключён".to_string(),
+                status: "skipped".to_string(),
+                latency_ms: None,
+                note: None,
+            };
+        }
+        let mut domains = if !cf_user.is_empty() {
+            cf_user
+        } else {
+            let mut list = default_cfproxy_domains();
+            shuffle_slice(&mut list);
+            list
+        };
+        domains.truncate(3);
+
+        let h2_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .ok();
+
+        let mut last_err: Option<String> = None;
+        for base in domains {
+            let host = format!("kws2.{base}");
+            if let Some(ref client) = h2_client {
+                let url = format!("https://{host}/api");
+                let started = Instant::now();
+                if let Ok(Ok(resp)) =
+                    tokio::time::timeout(Duration::from_secs(4), client.head(&url).send()).await
+                {
+                    let code = resp.status().as_u16();
+                    if resp.version() == reqwest::Version::HTTP_2
+                        && ((200..300).contains(&code) || code == 405 || code == 501)
+                    {
+                        let ms = started.elapsed().as_millis().max(1) as u64;
+                        return TgRouteProbeItem {
+                            name: "CF Proxy".to_string(),
+                            detail: format!("HTTP/2 • {base}"),
+                            status: "ok".to_string(),
+                            latency_ms: Some(ms),
+                            note: None,
+                        };
+                    }
+                }
+            }
+
+            let started = Instant::now();
+            match RawWebSocket::connect(&host, &host, WS_PATH, None, true, Duration::from_secs(4))
+                .await
+            {
+                Ok(ws) => {
+                    let ms = started.elapsed().as_millis().max(1) as u64;
+                    ws.close().await;
+                    return TgRouteProbeItem {
+                        name: "CF Proxy".to_string(),
+                        detail: format!("WS • {base}"),
+                        status: "ok".to_string(),
+                        latency_ms: Some(ms),
+                        note: None,
+                    };
+                }
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+
+        TgRouteProbeItem {
+            name: "CF Proxy".to_string(),
+            detail: "HTTP/2 и WS недоступны".to_string(),
+            status: "fail".to_string(),
+            latency_ms: None,
+            note: last_err,
+        }
+    };
+
+    let worker_domains = normalize_domain_list(&cfg.cf_worker_domains);
+    let worker_fut = async move {
+        let Some(domain) = worker_domains.into_iter().next() else {
+            return TgRouteProbeItem {
+                name: "CF Worker".to_string(),
+                detail: "Не задан".to_string(),
+                status: "skipped".to_string(),
+                latency_ms: None,
+                note: None,
+            };
+        };
+        let path = "/apiws?dst=149.154.167.51&dc=2";
+        let started = Instant::now();
+        match RawWebSocket::connect(&domain, &domain, path, None, true, Duration::from_secs(5))
+            .await
+        {
+            Ok(ws) => {
+                let ms = started.elapsed().as_millis().max(1) as u64;
+                ws.close().await;
+                TgRouteProbeItem {
+                    name: "CF Worker".to_string(),
+                    detail: domain,
+                    status: "ok".to_string(),
+                    latency_ms: Some(ms),
+                    note: None,
+                }
+            }
+            Err(err) => TgRouteProbeItem {
+                name: "CF Worker".to_string(),
+                detail: domain,
+                status: "fail".to_string(),
+                latency_ms: None,
+                note: Some(err.to_string()),
+            },
+        }
+    };
+
+    let (direct, fronting, cf, worker) = tokio::join!(direct_fut, fronting_fut, cf_fut, worker_fut);
+    let items = vec![direct, fronting, cf, worker];
+
+    let ok_items: Vec<&TgRouteProbeItem> = items.iter().filter(|i| i.status == "ok").collect();
+    let summary = if ok_items.is_empty() {
+        "Рабочих маршрутов не найдено — проверьте сеть или добавьте CF Worker.".to_string()
+    } else if let Some(best) = ok_items
+        .iter()
+        .min_by_key(|i| i.latency_ms.unwrap_or(u64::MAX))
+    {
+        let ms = best.latency_ms.unwrap_or(0);
+        format!(
+            "Доступно: {} из {} • быстрый: {} ({ms} мс)",
+            ok_items.len(),
+            items.iter().filter(|i| i.status != "skipped").count(),
+            best.name
+        )
+    } else {
+        format!("Доступно маршрутов: {}", ok_items.len())
+    };
+
+    TgRouteProbeReport { items, summary }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,6 @@
 use crate::admin;
+use crate::autotest::AutotestMode;
+use crate::process::format_uptime;
 use crate::ui::theme::{
     action_button, glass_card_full, paint_folder_icon, paint_power_stage, paint_service_badge,
     paint_star_icon, paint_warn_icon, pill_badge, state_accent, status_dot, BtnKind,
@@ -218,10 +220,15 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                 let tg_starting = app.tg_proxy_status.state == "starting";
                 let tg_err = app.tg_proxy_status.state == "error";
                 let (dot_c, border_tint, sub_text, sub_color) = if tg_running {
+                    let text = if app.tg_proxy_status.allow_lan {
+                        format!("LAN :{}", app.tg_proxy_status.port)
+                    } else {
+                        format!("127.0.0.1:{}", app.tg_proxy_status.port)
+                    };
                     (
                         ACCENT_ACTIVE_BRIGHT,
                         Some(Color32::from_rgba_unmultiplied(16, 185, 129, 60)),
-                        format!("127.0.0.1:{}", app.tg_proxy_status.port),
+                        text,
                         ACCENT_MINT,
                     )
                 } else if tg_starting {
@@ -302,6 +309,7 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         let autotest_enabled = !app.strategies.is_empty()
                             && (!app.busy || is_testing)
                             && !app.autotest.cancelling;
@@ -323,7 +331,16 @@ pub fn render_home_tab(app: &mut ZapretApp, ui: &mut Ui) {
                             )
                             .clicked()
                         {
-                            app.toggle_autotest();
+                            app.toggle_autotest(AutotestMode::Full);
+                        }
+                        if !is_testing
+                            && action_button(ui, "Топ-5", BtnKind::Normal, autotest_enabled)
+                                .on_hover_text(
+                                    "Быстрый тест 5 лучших стратегий по прошлой истории (~15–20 с)",
+                                )
+                                .clicked()
+                        {
+                            app.toggle_autotest(AutotestMode::FastTop5);
                         }
                     });
                 });
@@ -440,12 +457,17 @@ fn build_status_texts(app: &ZapretApp, proc_state: &str) -> (String, String, Opt
             ("Запуск...".to_string(), sub, None)
         }
         "running" => {
-            let sub = app
+            let base = app
                 .autotest
                 .last_message
                 .clone()
                 .or_else(|| current_strat.map(|s| format!("Стратегия: {}", s.display_name)))
                 .unwrap_or_else(|| "Обход DPI работает".to_string());
+            let sub = if let Some(started) = app.process.started_at {
+                format!("{base} • {}", format_uptime(started.elapsed()))
+            } else {
+                base
+            };
             ("Активно".to_string(), sub, None)
         }
         "error" => {

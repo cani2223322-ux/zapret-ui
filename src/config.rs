@@ -28,6 +28,10 @@ pub struct AppConfig {
     pub start_minimized: bool,
     #[serde(default)]
     pub auto_recover_bypass: bool,
+    #[serde(default = "default_true")]
+    pub tray_notifications: bool,
+    #[serde(default)]
+    pub autotest_include_user_sites: bool,
     #[serde(default)]
     pub last_autotest_results: BTreeMap<String, StrategyAutotestScore>,
     #[serde(default)]
@@ -43,6 +47,8 @@ impl Default for AppConfig {
             auto_start_bypass: false,
             start_minimized: false,
             auto_recover_bypass: false,
+            tray_notifications: true,
+            autotest_include_user_sites: false,
             last_autotest_results: BTreeMap::new(),
             tg_proxy: TgProxyConfig::default(),
         }
@@ -188,6 +194,8 @@ mod tests {
             auto_start_bypass: true,
             start_minimized: true,
             auto_recover_bypass: true,
+            tray_notifications: false,
+            autotest_include_user_sites: true,
             last_autotest_results: results,
             tg_proxy: TgProxyConfig {
                 port: 1555,
@@ -198,6 +206,7 @@ mod tests {
                 enable_h2_media: false,
                 cf_user_domains: vec!["example.com".to_string()],
                 cf_worker_domains: vec!["w.workers.dev".to_string()],
+                allow_lan: true,
             },
         };
 
@@ -222,11 +231,14 @@ mod tests {
         assert!(!parsed.auto_start_bypass);
         assert!(!parsed.start_minimized);
         assert!(!parsed.auto_recover_bypass);
+        assert!(parsed.tray_notifications);
+        assert!(!parsed.autotest_include_user_sites);
         assert!(parsed.last_autotest_results.is_empty());
         assert_eq!(parsed.tg_proxy.port, 1443);
         assert!(parsed.tg_proxy.enable_cf_proxy);
         assert!(parsed.tg_proxy.enable_h2_media);
         assert!(!parsed.tg_proxy.auto_start);
+        assert!(!parsed.tg_proxy.allow_lan);
     }
 
     #[test]

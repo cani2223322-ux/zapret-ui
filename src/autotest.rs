@@ -9,6 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutotestMode {
+    Full,
+    FastTop5,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidateScore {
     pub file_name: String,
@@ -17,6 +23,8 @@ pub struct CandidateScore {
     pub avg_latency_ms: u64,
     pub discord_ok: bool,
     pub youtube_ok: bool,
+    pub custom_sites_ok: usize,
+    pub custom_sites_total: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +78,8 @@ pub fn is_better_candidate(new: &CandidateScore, current: Option<&CandidateScore
         Some(prev) => {
             if new.tier != prev.tier {
                 new.tier > prev.tier
+            } else if new.custom_sites_total > 0 && new.custom_sites_ok != prev.custom_sites_ok {
+                new.custom_sites_ok > prev.custom_sites_ok
             } else {
                 new.avg_latency_ms < prev.avg_latency_ms
             }
@@ -77,11 +87,67 @@ pub fn is_better_candidate(new: &CandidateScore, current: Option<&CandidateScore
     }
 }
 
+/// Подбирает до `limit` лучших кандидатов для быстрого автоподбора:
+/// сначала лучшие по прошлой истории (`tier DESC`, `latency_ms ASC`),
+/// затем текущую выбранную, затем добирает из общего списка.
+pub fn select_fast_top_strategies(
+    all: &[StrategyItem],
+    saved_results: &BTreeMap<String, StrategyAutotestScore>,
+    current: Option<&str>,
+    limit: usize,
+) -> Vec<StrategyItem> {
+    if limit == 0 || all.is_empty() {
+        return Vec::new();
+    }
+    let mut picked: Vec<StrategyItem> = Vec::with_capacity(limit.min(all.len()));
+    let mut ranked: Vec<(&String, &StrategyAutotestScore)> = saved_results.iter().collect();
+    ranked.sort_by(|(a_name, a), (b_name, b)| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| a.latency_ms.cmp(&b.latency_ms))
+            .then_with(|| a_name.cmp(b_name))
+    });
+
+    for (name, _) in ranked {
+        if picked.len() >= limit {
+            break;
+        }
+        if let Some(item) = all.iter().find(|s| &s.file_name == name) {
+            if !picked.iter().any(|p| p.file_name == item.file_name) {
+                picked.push(item.clone());
+            }
+        }
+    }
+
+    if let Some(cur) = current {
+        if picked.len() < limit {
+            if let Some(item) = all.iter().find(|s| s.file_name == cur) {
+                if !picked.iter().any(|p| p.file_name == item.file_name) {
+                    picked.push(item.clone());
+                }
+            }
+        }
+    }
+
+    for item in all {
+        if picked.len() >= limit {
+            break;
+        }
+        if !picked.iter().any(|p| p.file_name == item.file_name) {
+            picked.push(item.clone());
+        }
+    }
+
+    picked
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_autotest(
     rt: tokio::runtime::Handle,
     zapret_dir: PathBuf,
     strategies: Vec<StrategyItem>,
+    extra_domains: Vec<String>,
+    merge_results: bool,
     config_path: PathBuf,
     config: Arc<Mutex<AppConfig>>,
     process: Arc<Mutex<ProcessManager>>,
@@ -155,7 +221,7 @@ pub fn spawn_autotest(
                 break;
             }
 
-            let probe = probe_for_autotest().await;
+            let probe = probe_for_autotest(&extra_domains).await;
             let tier = probe.tier();
 
             if tier > 0 {
@@ -177,6 +243,8 @@ pub fn spawn_autotest(
                     avg_latency_ms: avg_ms,
                     discord_ok: probe.discord.status == "online",
                     youtube_ok: probe.youtube.status == "online",
+                    custom_sites_ok: probe.custom_sites_ok,
+                    custom_sites_total: probe.custom_sites_total,
                 };
                 if is_better_candidate(&candidate, best.as_ref()) {
                     best = Some(candidate);
@@ -186,11 +254,22 @@ pub fn spawn_autotest(
 
         // Сохраняем результаты всех рабочих стратегий в config.json,
         // чтобы они отображались в списке стратегий и в меню трея.
-        if !results.is_empty() {
+        let saved_results = if !results.is_empty() {
             let mut cfg = config.lock().unwrap();
-            cfg.last_autotest_results = results.clone();
+            if merge_results {
+                for (k, v) in &results {
+                    cfg.last_autotest_results.insert(k.clone(), v.clone());
+                }
+            } else {
+                cfg.last_autotest_results = results.clone();
+            }
             let _ = save_config(&config_path, &cfg);
-        }
+            cfg.last_autotest_results.clone()
+        } else if merge_results {
+            config.lock().unwrap().last_autotest_results.clone()
+        } else {
+            results.clone()
+        };
 
         // Apply best candidate if found and not cancelled; otherwise stop cleanly.
         let (applied, final_status, message) = if cancelled {
@@ -222,15 +301,20 @@ pub fn spawn_autotest(
                     .await
                     .unwrap_or_default();
 
+                    let sites_suffix = if winner.custom_sites_total > 0 {
+                        format!(", сайты {}/{}", winner.custom_sites_ok, winner.custom_sites_total)
+                    } else {
+                        String::new()
+                    };
                     let msg = if winner.tier >= 2 {
                         format!(
-                            "Лучшая: {} ({} мс)",
-                            winner.display_name, winner.avg_latency_ms
+                            "Лучшая: {} ({} мс{})",
+                            winner.display_name, winner.avg_latency_ms, sites_suffix
                         )
                     } else {
                         format!(
-                            "Частично: {} ({} мс)",
-                            winner.display_name, winner.avg_latency_ms
+                            "Частично: {} ({} мс{})",
+                            winner.display_name, winner.avg_latency_ms, sites_suffix
                         )
                     };
                     (st.state == "running", st, msg)
@@ -270,7 +354,7 @@ pub fn spawn_autotest(
             best_tier: best.as_ref().map(|b| b.tier).unwrap_or(0),
             process: final_status,
             message,
-            results,
+            results: saved_results,
         };
         on_finished(finished);
     });
@@ -288,6 +372,8 @@ mod tests {
             avg_latency_ms: ms,
             discord_ok: tier >= 2,
             youtube_ok: tier >= 2,
+            custom_sites_ok: 0,
+            custom_sites_total: 0,
         }
     }
 
@@ -308,5 +394,56 @@ mod tests {
 
         let full_with_media = cand("FAKE TLS", 3, 180);
         assert!(is_better_candidate(&full_with_media, Some(&both_fast)));
+
+        let mut custom_more = cand("CUSTOM2", 3, 250);
+        custom_more.custom_sites_ok = 2;
+        custom_more.custom_sites_total = 2;
+        let mut custom_less = cand("CUSTOM1", 3, 90);
+        custom_less.custom_sites_ok = 1;
+        custom_less.custom_sites_total = 2;
+        assert!(is_better_candidate(&custom_more, Some(&custom_less)));
+    }
+
+    #[test]
+    fn select_fast_top_strategies_prioritizes_saved_and_current() {
+        let strat = |name: &str| StrategyItem {
+            file_name: name.to_string(),
+            display_name: name.to_string(),
+            engine: "winws2".to_string(),
+        };
+        let all = vec![
+            strat("a.bat"),
+            strat("b.bat"),
+            strat("c.bat"),
+            strat("d.bat"),
+            strat("e.bat"),
+            strat("f.bat"),
+        ];
+        let mut saved = BTreeMap::new();
+        saved.insert(
+            "d.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 80,
+            },
+        );
+        saved.insert(
+            "b.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 2,
+                latency_ms: 50,
+            },
+        );
+        saved.insert(
+            "missing.bat".to_string(),
+            StrategyAutotestScore {
+                tier: 3,
+                latency_ms: 10,
+            },
+        );
+
+        let top = select_fast_top_strategies(&all, &saved, Some("f.bat"), 5);
+        let names: Vec<&str> = top.iter().map(|s| s.file_name.as_str()).collect();
+        assert_eq!(names, vec!["d.bat", "b.bat", "f.bat", "a.bat", "c.bat"]);
     }
 }

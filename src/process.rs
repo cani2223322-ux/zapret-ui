@@ -4,7 +4,7 @@ use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -27,6 +27,8 @@ pub struct ProcessStatus {
     pub engine: Option<String>,
     pub pid: Option<u32>,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub started_at: Option<Instant>,
 }
 
 impl Default for ProcessStatus {
@@ -37,7 +39,22 @@ impl Default for ProcessStatus {
             engine: None,
             pid: None,
             error: None,
+            started_at: None,
         }
+    }
+}
+
+pub fn format_uptime(d: Duration) -> String {
+    let total_secs = d.as_secs();
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}ч {mins:02}м")
+    } else if mins > 0 {
+        format!("{mins}м {secs:02}с")
+    } else {
+        format!("{secs}с")
     }
 }
 
@@ -203,6 +220,7 @@ impl ProcessManager {
             engine: None,
             pid: None,
             error: None,
+            started_at: None,
         };
         self.status.clone()
     }
@@ -215,6 +233,7 @@ impl ProcessManager {
             engine: None,
             pid: None,
             error: Some(error),
+            started_at: None,
         };
         self.status.clone()
     }
@@ -279,6 +298,7 @@ pub fn start_process(
             engine: Some(parsed.engine.clone()),
             pid: None,
             error: None,
+            started_at: None,
         };
     }
 
@@ -301,6 +321,7 @@ pub fn start_process(
                 engine: Some(parsed.engine),
                 pid: None,
                 error: Some(format!("Не удалось запустить процесс: {err}")),
+                started_at: None,
             };
             let mut guard = manager.lock().unwrap();
             guard.status = status.clone();
@@ -342,6 +363,7 @@ pub fn start_process(
                 engine: Some(parsed.engine),
                 pid: None,
                 error: Some(err_text),
+                started_at: None,
             };
             let mut guard = manager.lock().unwrap();
             guard.status = status.clone();
@@ -356,6 +378,7 @@ pub fn start_process(
                 engine: Some(parsed.engine),
                 pid: None,
                 error: Some(format!("Ошибка проверки состояния процесса: {err}")),
+                started_at: None,
             };
             let mut guard = manager.lock().unwrap();
             guard.status = status.clone();
@@ -373,6 +396,7 @@ pub fn start_process(
         engine: Some(parsed.engine.clone()),
         pid: Some(pid),
         error: None,
+        started_at: Some(Instant::now()),
     };
 
     {
@@ -452,6 +476,7 @@ pub fn start_process(
                     engine: Some(engine_bg),
                     pid: None,
                     error: Some(reason),
+                    started_at: None,
                 };
                 guard.status = st.clone();
                 st
@@ -578,5 +603,13 @@ mod tests {
         assert!(std::str::from_utf8(&sliced).is_err());
         trim_leading_utf8_continuations(&mut sliced);
         assert_eq!(std::str::from_utf8(&sliced).unwrap(), "ривет");
+    }
+
+    #[test]
+    fn formats_uptime_ranges() {
+        assert_eq!(format_uptime(Duration::from_secs(0)), "0с");
+        assert_eq!(format_uptime(Duration::from_secs(42)), "42с");
+        assert_eq!(format_uptime(Duration::from_secs(845)), "14м 05с");
+        assert_eq!(format_uptime(Duration::from_secs(8040)), "2ч 14м");
     }
 }

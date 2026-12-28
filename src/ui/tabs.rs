@@ -841,6 +841,66 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                         }
                     }
                 }
+
+                row_divider(ui);
+
+                // 6) Уведомления в трее
+                {
+                    let mut val = app.tray_notifications;
+                    if setting_toggle_row(
+                        ui,
+                        "Уведомления в трее",
+                        "Сообщать о сбоях, автовосстановлении и обновлениях при скрытом окне",
+                        &mut val,
+                        true,
+                        None,
+                    ) {
+                        match app.core.set_tray_notifications(val) {
+                            Ok(saved) => {
+                                app.tray_notifications = saved;
+                                app.show_toast(
+                                    if saved {
+                                        "Уведомления в трее включены"
+                                    } else {
+                                        "Уведомления в трее отключены"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(err) => app.show_toast(err, true),
+                        }
+                    }
+                }
+
+                row_divider(ui);
+
+                // 7) Учитывать пользовательский список в автоподборе
+                {
+                    let mut val = app.autotest_include_user_sites;
+                    if setting_toggle_row(
+                        ui,
+                        "Учитывать мой список в автоподборе",
+                        "Дополнительно проверять домены из list-general-user.txt (до 4 шт.)",
+                        &mut val,
+                        true,
+                        None,
+                    ) {
+                        match app.core.set_autotest_include_user_sites(val) {
+                            Ok(saved) => {
+                                app.autotest_include_user_sites = saved;
+                                app.show_toast(
+                                    if saved {
+                                        "Пользовательские сайты учитываются в автоподборе"
+                                    } else {
+                                        "Проверка пользовательских сайтов в автоподборе отключена"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(err) => app.show_toast(err, true),
+                        }
+                    }
+                }
             });
 
             ui.add_space(7.0);
@@ -998,10 +1058,7 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                     )
                     .clicked()
                     {
-                        app.checking_zapret_update = true;
-                        app.zapret_update_status =
-                            Some("Проверяем релизы Flowseal на GitHub...".to_string());
-                        app.core.spawn_check_zapret_update();
+                        app.trigger_check_zapret_update(false);
                     }
 
                     if action_button(
@@ -1045,6 +1102,52 @@ pub fn render_tools_tab(app: &mut ZapretApp, ui: &mut Ui) {
                     ui.add_space(6.0);
                     status_box(ui, msg);
                 }
+            });
+
+            ui.add_space(7.0);
+
+            // 2.5. Резервная копия настроек (экспорт / импорт)
+            glass_card_full(ui, None, |ui| {
+                ui.label(
+                    RichText::new("Резервная копия настроек")
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Конфиг, secret Telegram Proxy и пользовательские списки в один JSON")
+                        .size(11.3)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if action_button(
+                        ui,
+                        if app.backup_busy {
+                            "Ожидание..."
+                        } else {
+                            "Экспорт в файл"
+                        },
+                        BtnKind::Normal,
+                        !app.backup_busy,
+                    )
+                    .clicked()
+                    {
+                        app.backup_busy = true;
+                        app.core.spawn_export_backup();
+                    }
+                    if action_button(
+                        ui,
+                        "Импорт из файла",
+                        BtnKind::Accent,
+                        !app.backup_busy && not_testing,
+                    )
+                    .clicked()
+                    {
+                        app.backup_busy = true;
+                        app.core.spawn_import_backup();
+                    }
+                });
             });
 
             ui.add_space(7.0);

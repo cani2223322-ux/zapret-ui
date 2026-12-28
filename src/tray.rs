@@ -62,6 +62,11 @@ enum TrayCommand {
         scores: BTreeMap<String, StrategyAutotestScore>,
         tg_proxy_running: bool,
     },
+    Notify {
+        title: String,
+        body: String,
+        is_error: bool,
+    },
     Shutdown,
 }
 
@@ -217,6 +222,8 @@ impl TrayController {
 
                 let _ = init_tx.send(Ok(()));
                 let mut last_state = state;
+                #[cfg(windows)]
+                let tray_hwnd = find_tray_icon_hwnd();
 
                 #[cfg(windows)]
                 {
@@ -261,6 +268,15 @@ impl TrayController {
                                         &strategies,
                                         selected_strategy.as_deref(),
                                     )));
+                                }
+                                TrayCommand::Notify {
+                                    title,
+                                    body,
+                                    is_error,
+                                } => {
+                                    if let Some(hwnd) = tray_hwnd {
+                                        show_tray_balloon(hwnd, &title, &body, is_error);
+                                    }
                                 }
                                 TrayCommand::Shutdown => {
                                     should_exit = true;
@@ -322,6 +338,7 @@ impl TrayController {
                                     selected_strategy.as_deref(),
                                 )));
                             }
+                            TrayCommand::Notify { .. } => {}
                             TrayCommand::Shutdown => break,
                         }
                     }
@@ -361,10 +378,101 @@ impl TrayController {
         self.wake_event.signal();
     }
 
+    pub fn notify(&self, title: String, body: String, is_error: bool) {
+        let _ = self.tx.send(TrayCommand::Notify {
+            title,
+            body,
+            is_error,
+        });
+        #[cfg(windows)]
+        self.wake_event.signal();
+    }
+
     pub fn shutdown(&self) {
         let _ = self.tx.send(TrayCommand::Shutdown);
         #[cfg(windows)]
         self.wake_event.signal();
+    }
+}
+
+fn copy_wide_truncated(src: &str, dst: &mut [u16]) {
+    if dst.is_empty() {
+        return;
+    }
+    let max_units = dst.len() - 1;
+    let mut written = 0usize;
+    for unit in src.encode_utf16() {
+        if written >= max_units {
+            break;
+        }
+        dst[written] = unit;
+        written += 1;
+    }
+    dst[written] = 0;
+}
+
+#[cfg(windows)]
+fn find_tray_icon_hwnd() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW};
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            if name == "tray_icon_app" {
+                let out = lparam as *mut usize;
+                *out = hwnd as usize;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut found: usize = 0;
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(enum_proc),
+            (&mut found as *mut usize) as LPARAM,
+        );
+    }
+    if found != 0 {
+        Some(found as HWND)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn show_tray_balloon(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    title: &str,
+    body: &str,
+    is_error: bool,
+) {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_INFO, NIIF_ERROR, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY,
+        NOTIFYICONDATAW,
+    };
+
+    let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = (if is_error { NIIF_ERROR } else { NIIF_INFO }) | NIIF_RESPECT_QUIET_TIME;
+    copy_wide_truncated(title, &mut nid.szInfoTitle);
+    copy_wide_truncated(body, &mut nid.szInfo);
+
+    unsafe {
+        if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+            nid.uID = 0;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 }
 
@@ -629,5 +737,18 @@ mod tests {
                 assert_ne!(center_pixels[i], center_pixels[j]);
             }
         }
+    }
+
+    #[test]
+    fn copy_wide_truncated_handles_cyrillic_and_bounds() {
+        let mut buf = [0xFFFFu16; 6];
+        copy_wide_truncated("Обход работает", &mut buf);
+        assert_eq!(buf[5], 0);
+        assert_eq!(String::from_utf16_lossy(&buf[..5]), "Обход");
+
+        let mut small = [0xFFFFu16; 8];
+        copy_wide_truncated("Ок", &mut small);
+        assert_eq!(small[2], 0);
+        assert_eq!(String::from_utf16_lossy(&small[..2]), "Ок");
     }
 }

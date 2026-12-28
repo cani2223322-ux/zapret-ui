@@ -152,3 +152,16 @@
   - Примечание: `cargo clippy` не установлен в локальном toolchain (`rustup component add clippy`).
 - Осталось / next steps:
   - Визуально проверить 5 вкладок и вкладку «Telegram» после закрытия запущенного `zapret-ui.exe`, протестировать живое подключение Telegram Desktop (`tg://proxy`), и по команде пользователя выпустить релиз (например, `v0.7.0`).
+
+## 2026-12-28 — Внедрение 6 новых функций (LAN+QR, проверка маршрутов TG, уведомления, бэкап, Топ-5, аптайм)
+- Сделано:
+  - Добавлена pure-Rust зависимость `qrcode = "0.14"` (0 новых системных DLL).
+  - **П.1 (LAN + QR-код для телефона)**: `TgProxyConfig::allow_lan`, `detect_lan_ipv4()`, `build_tg_proxy_link_for_host()`, `ensure_tg_proxy_firewall_rule()` (только `profile=private`), бинд `0.0.0.0` при `allow_lan`, тумблер во вкладке «Telegram», модалка `render_tg_qr_modal` с векторным QR-кодом и кнопкой открытия порта в Windows Firewall.
+  - **П.2 («Проверить маршруты» TG)**: `probe_tg_routes()` в `src/tg_proxy/transport.rs` (параллельная проверка `Direct WS`, `Domain Fronting`, `CF Proxy`, `CF Worker` с пингом) и вывод карточки результатов во вкладке «Telegram».
+  - **П.3 (Уведомления в трее)**: `TrayController::notify()` + `show_tray_balloon()` (`Shell_NotifyIconW` / `NIF_INFO`, поиск `HWND` класса `tray_icon_app`), `AppCore::notify_if_hidden()`, тумблер `tray_notifications` в «Сервисе».
+  - **П.4 (Автопроверка Flowseal + Экспорт/Импорт)**: тихая проверка обновлений стратегий Flowseal через 2 с после старта; новый модуль `src/backup.rs` (`export_backup`, `import_backup`, лимит 5 МБ, проверка `schema_version` и секрета TG Proxy) и карточка «Резервная копия настроек» в «Сервисе».
+  - **П.5 (Топ-5 + пользовательские сайты в автоподборе)**: `AutotestMode::FastTop5`, `select_fast_top_strategies()`, `read_probeable_user_domains()` (до 4 доменов), расширенный `probe_for_autotest()`, кнопка «Топ-5» на «Главной» и тумблер `autotest_include_user_sites` в «Сервисе» (с merge результатов для Топ-5).
+  - **П.6 (Аптайм + сброс статистики TG)**: `ProcessStatus::started_at` + `format_uptime()` на «Главной» и `reset_counters_keep_active()` + кнопка «Сброс» во вкладке «Telegram».
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**46/46** за 0.83 с, +6 новых тестов), пересобран NSIS `Zapret UI_0.6.0_x64-setup.exe` (**6.27 MiB**), `dumpbin /DEPENDENTS` — только системные DLL Windows. Обновлён `CHANGELOG.md` (`## Не выпущено`).
+- Осталось / next steps:
+  - Провести аудит/живое тестирование новых функций (LAN+QR, уведомления в трее, «Проверить маршруты», бэкап, Топ-5) после закрытия запущенного `zapret-ui.exe`, и по команде пользователя выпустить `v0.7.0`.

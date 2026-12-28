@@ -3,6 +3,7 @@ pub mod tabs;
 pub mod telegram;
 pub mod theme;
 
+use crate::autotest::AutotestMode;
 use crate::backend::{AppCore, InitialSnapshot, UiEvent};
 use crate::config::StrategyAutotestScore;
 use crate::filters::FiltersState;
@@ -11,7 +12,10 @@ use crate::probe::CustomSiteCheck;
 use crate::process::ProcessStatus;
 use crate::single_instance::SingleInstanceGuard;
 use crate::strategy::StrategyItem;
-use crate::tg_proxy::{transport::parse_domain_list_strict, TgProxyConfig, TgProxyStatus};
+use crate::tg_proxy::{
+    transport::{parse_domain_list_strict, TgRouteProbeReport},
+    TgProxyConfig, TgProxyStatus,
+};
 use crate::tools::{AppUpdateCheck, DiagnosticItem};
 use crate::ui::theme::{
     install_fonts_and_style, nav_tab_button, paint_ambient_backdrop, paint_power_icon, pill_badge,
@@ -87,6 +91,8 @@ pub struct ZapretApp {
     pub auto_start_bypass: bool,
     pub start_minimized: bool,
     pub auto_recover_bypass: bool,
+    pub tray_notifications: bool,
+    pub autotest_include_user_sites: bool,
     pub autostart_with_windows: bool,
     pub autostart_busy: bool,
     pub autotest_results: BTreeMap<String, StrategyAutotestScore>,
@@ -144,12 +150,14 @@ pub struct ZapretApp {
 
     pub confirm_clear_discord_until: Option<f64>,
     pub clearing_discord: bool,
+    pub backup_busy: bool,
 
     // Вкладка Telegram
     pub tg_proxy_config: TgProxyConfig,
     pub tg_proxy_status: TgProxyStatus,
     pub tg_proxy_busy: bool,
     pub tg_auto_start: bool,
+    pub tg_allow_lan: bool,
     pub tg_port_input: String,
     pub tg_secret_input: String,
     pub tg_dc_mode: String,
@@ -160,6 +168,10 @@ pub struct ZapretApp {
     pub tg_log_expanded: bool,
     pub tg_log_text: String,
     pub tg_status_last_refresh: Instant,
+    pub tg_show_qr_modal: bool,
+    pub tg_firewall_busy: bool,
+    pub tg_probing_routes: bool,
+    pub tg_route_report: Option<TgRouteProbeReport>,
 
     // Модалка и toast
     pub show_about: bool,
@@ -197,6 +209,8 @@ impl ZapretApp {
             auto_start_bypass: snap.auto_start_bypass,
             start_minimized: snap.start_minimized,
             auto_recover_bypass: snap.auto_recover_bypass,
+            tray_notifications: snap.tray_notifications,
+            autotest_include_user_sites: snap.autotest_include_user_sites,
             autostart_with_windows: snap.autostart_with_windows,
             autostart_busy: false,
             autotest_results: snap.autotest_results,
@@ -243,10 +257,12 @@ impl ZapretApp {
             engine_log_last_refresh: Instant::now(),
             confirm_clear_discord_until: None,
             clearing_discord: false,
+            backup_busy: false,
             tg_proxy_config: snap.tg_proxy_config.clone(),
             tg_proxy_status: snap.tg_proxy_status,
             tg_proxy_busy: false,
             tg_auto_start: snap.tg_proxy_config.auto_start,
+            tg_allow_lan: snap.tg_proxy_config.allow_lan,
             tg_port_input: snap.tg_proxy_config.port.to_string(),
             tg_secret_input: snap.tg_proxy_config.secret.clone(),
             tg_dc_mode: telegram::dc_mode_from_redirects(&snap.tg_proxy_config.dc_redirects)
@@ -258,6 +274,10 @@ impl ZapretApp {
             tg_log_expanded: false,
             tg_log_text: String::new(),
             tg_status_last_refresh: Instant::now(),
+            tg_show_qr_modal: false,
+            tg_firewall_busy: false,
+            tg_probing_routes: false,
+            tg_route_report: None,
             show_about: false,
             toast: None,
             started_at: Instant::now(),
@@ -322,6 +342,7 @@ impl ZapretApp {
             .unwrap_or(&raw_secret);
         let secret_changed = !norm_secret.eq_ignore_ascii_case(&self.tg_proxy_config.secret);
         let auto_changed = self.tg_auto_start != self.tg_proxy_config.auto_start;
+        let allow_lan_changed = self.tg_allow_lan != self.tg_proxy_config.allow_lan;
         let dc_changed =
             self.tg_dc_mode != telegram::dc_mode_from_redirects(&self.tg_proxy_config.dc_redirects);
         let cf_changed = self.tg_cf_proxy != self.tg_proxy_config.enable_cf_proxy;
@@ -337,6 +358,7 @@ impl ZapretApp {
         port_changed
             || secret_changed
             || auto_changed
+            || allow_lan_changed
             || dc_changed
             || cf_changed
             || h2_changed
@@ -447,7 +469,7 @@ impl ZapretApp {
         self.core.spawn_select_strategy(file_name, false);
     }
 
-    pub fn toggle_autotest(&mut self) {
+    pub fn toggle_autotest(&mut self, mode: AutotestMode) {
         if self.autotest.active {
             if self.autotest.cancelling {
                 return;
@@ -464,13 +486,13 @@ impl ZapretApp {
         }
 
         self.autotest.last_message = None;
-        match self.core.start_autotest() {
+        match self.core.start_autotest(mode) {
             Ok(total) => {
                 self.autotest = AutotestUiState {
                     active: true,
                     cancelling: false,
                     current_index: 1,
-                    total: total.max(self.strategies.len()),
+                    total: total.max(1),
                     current_name: self
                         .strategies
                         .first()
@@ -500,6 +522,18 @@ impl ZapretApp {
         self.core.spawn_check_app_update(silent);
     }
 
+    pub fn trigger_check_zapret_update(&mut self, silent: bool) {
+        if self.checking_zapret_update || self.updating_zapret || self.updating_ipset {
+            return;
+        }
+        self.checking_zapret_update = true;
+        if !silent {
+            self.zapret_update_status =
+                Some("Проверяем релизы Flowseal на GitHub...".to_string());
+        }
+        self.core.spawn_check_zapret_update(silent);
+    }
+
     fn apply_snapshot(&mut self, snap: InitialSnapshot) {
         self.app_version = snap.app_version;
         self.is_admin = snap.is_admin;
@@ -512,12 +546,26 @@ impl ZapretApp {
         self.auto_start_bypass = snap.auto_start_bypass;
         self.start_minimized = snap.start_minimized;
         self.auto_recover_bypass = snap.auto_recover_bypass;
+        self.tray_notifications = snap.tray_notifications;
+        self.autotest_include_user_sites = snap.autotest_include_user_sites;
         self.autostart_with_windows = snap.autostart_with_windows;
         self.autotest_results = snap.autotest_results;
         self.strategies = snap.strategies;
         self.selected_strategy = snap.selected_strategy;
         self.process = snap.process;
         self.dir_error = snap.dir_error;
+        self.tg_auto_start = snap.tg_proxy_config.auto_start;
+        self.tg_allow_lan = snap.tg_proxy_config.allow_lan;
+        self.tg_port_input = snap.tg_proxy_config.port.to_string();
+        self.tg_secret_input = snap.tg_proxy_config.secret.clone();
+        self.tg_dc_mode =
+            telegram::dc_mode_from_redirects(&snap.tg_proxy_config.dc_redirects).to_string();
+        self.tg_cf_proxy = snap.tg_proxy_config.enable_cf_proxy;
+        self.tg_h2_media = snap.tg_proxy_config.enable_h2_media;
+        self.tg_worker_input = snap.tg_proxy_config.cf_worker_domains.join(", ");
+        self.tg_user_domains_input = snap.tg_proxy_config.cf_user_domains.join(", ");
+        self.tg_proxy_config = snap.tg_proxy_config;
+        self.tg_proxy_status = snap.tg_proxy_status;
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -849,21 +897,34 @@ impl ZapretApp {
                         Err(err) => self.show_toast(err, true),
                     }
                 }
-                UiEvent::ZapretUpdateChecked(res) => {
+                UiEvent::ZapretUpdateChecked { silent, result } => {
                     self.checking_zapret_update = false;
-                    match res {
+                    match result {
                         Ok(r) => {
                             self.zapret_update_available = r.update_available;
-                            self.zapret_update_status = Some(if r.update_available {
-                                format!(
+                            if r.update_available {
+                                self.zapret_update_status = Some(format!(
                                     "Доступна новая версия v{} (у вас v{})",
                                     r.latest_version, r.local_version
-                                )
-                            } else {
-                                format!("Установлена актуальная версия v{}", r.local_version)
-                            });
+                                ));
+                                if !silent {
+                                    self.show_toast(
+                                        format!("Доступно обновление стратегий v{}", r.latest_version),
+                                        false,
+                                    );
+                                }
+                            } else if !silent {
+                                self.zapret_update_status = Some(format!(
+                                    "Установлена актуальная версия v{}",
+                                    r.local_version
+                                ));
+                            }
                         }
-                        Err(err) => self.zapret_update_status = Some(err),
+                        Err(err) => {
+                            if !silent {
+                                self.zapret_update_status = Some(err);
+                            }
+                        }
                     }
                 }
                 UiEvent::ZapretUpdated {
@@ -1013,6 +1074,7 @@ impl ZapretApp {
                             let was_running = status.state == "running";
                             let err_msg = status.error.clone();
                             self.tg_auto_start = cfg.auto_start;
+                            self.tg_allow_lan = cfg.allow_lan;
                             self.tg_port_input = cfg.port.to_string();
                             self.tg_secret_input = cfg.secret.clone();
                             self.tg_dc_mode =
@@ -1041,6 +1103,44 @@ impl ZapretApp {
                             }
                         }
                         Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::TgRoutesProbed(report) => {
+                    self.tg_probing_routes = false;
+                    self.tg_route_report = Some(report);
+                }
+                UiEvent::TgFirewallUpdated(res) => {
+                    self.tg_firewall_busy = false;
+                    match res {
+                        Ok(msg) => self.show_toast(msg, false),
+                        Err(err) => self.show_toast(err, true),
+                    }
+                }
+                UiEvent::BackupExported(res) => {
+                    self.backup_busy = false;
+                    match res {
+                        Ok(msg) => self.show_toast(msg, false),
+                        Err(err) if !err.is_empty() => self.show_toast(err, true),
+                        Err(_) => {}
+                    }
+                }
+                UiEvent::BackupImported(res) => {
+                    self.backup_busy = false;
+                    match res {
+                        Ok((msg, snap)) => {
+                            self.apply_snapshot(snap);
+                            self.list_loaded_once = false;
+                            self.pending_list_switch = None;
+                            self.core.spawn_load_filters();
+                            if self.active_tab == ActiveTab::Lists {
+                                self.list_busy = true;
+                                self.core
+                                    .spawn_load_user_list(self.current_list_kind.clone());
+                            }
+                            self.show_toast(msg, false);
+                        }
+                        Err(err) if !err.is_empty() => self.show_toast(err, true),
+                        Err(_) => {}
                     }
                 }
                 UiEvent::Toast { message, is_error } => {
@@ -1445,10 +1545,11 @@ impl eframe::App for ZapretApp {
             .window_minimized
             .store(is_minimized, Ordering::SeqCst);
 
-        // Одноразовая тихая проверка обновлений через 2 секунды после старта
+        // Одноразовая тихая проверка обновлений UI и стратегий Flowseal через 2 секунды после старта
         if !self.startup_update_checked && self.started_at.elapsed() >= Duration::from_secs(2) {
             self.startup_update_checked = true;
             self.trigger_check_app_update(true);
+            self.trigger_check_zapret_update(true);
         } else if !self.startup_update_checked {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -1500,6 +1601,7 @@ impl eframe::App for ZapretApp {
             });
 
         tabs::render_about_modal(self, &ctx);
+        telegram::render_tg_qr_modal(self, &ctx);
         self.render_toast(&ctx);
     }
 

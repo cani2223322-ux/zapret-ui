@@ -2,6 +2,7 @@ pub mod admin;
 pub mod autostart;
 pub mod autotest;
 pub mod backend;
+pub mod backup;
 pub mod bundled;
 pub mod config;
 pub mod filters;

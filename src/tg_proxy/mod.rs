@@ -61,6 +61,8 @@ pub struct TgProxyConfig {
     pub cf_user_domains: Vec<String>,
     #[serde(default)]
     pub cf_worker_domains: Vec<String>,
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 impl Default for TgProxyConfig {
@@ -74,6 +76,7 @@ impl Default for TgProxyConfig {
             enable_h2_media: true,
             cf_user_domains: Vec::new(),
             cf_worker_domains: Vec::new(),
+            allow_lan: false,
         }
     }
 }
@@ -112,13 +115,102 @@ pub fn generate_random_secret_hex() -> String {
     s
 }
 
-pub fn build_tg_proxy_link(port: u16, secret_hex: &str) -> String {
+pub fn build_tg_proxy_link_for_host(host: &str, port: u16, secret_hex: &str) -> String {
     let clean = secret_hex.trim().to_lowercase();
     let clean = clean
         .strip_prefix("dd")
         .filter(|s| s.len() == 32)
         .unwrap_or(&clean);
-    format!("tg://proxy?server=127.0.0.1&port={port}&secret=dd{clean}")
+    format!("tg://proxy?server={host}&port={port}&secret=dd{clean}")
+}
+
+pub fn build_tg_proxy_link(port: u16, secret_hex: &str) -> String {
+    build_tg_proxy_link_for_host("127.0.0.1", port, secret_hex)
+}
+
+/// Определяет локальный IPv4-адрес ПК в LAN через UDP-маршрутизацию (без отправки трафика).
+pub fn detect_lan_ipv4() -> Option<String> {
+    use std::net::{IpAddr, UdpSocket};
+    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(target).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    if let IpAddr::V4(v4) = addr.ip() {
+                        if !v4.is_loopback() && !v4.is_unspecified() {
+                            return Some(v4.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Открывает входящий TCP-порт для Telegram Proxy только в частной сети (Private) Windows Firewall.
+pub fn ensure_tg_proxy_firewall_rule(port: u16, is_admin: bool) -> Result<String, String> {
+    if port < 1024 {
+        return Err("Порт должен быть в диапазоне 1024–65535.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        if !is_admin {
+            return Err("Для настройки Windows Firewall нужны права администратора.".to_string());
+        }
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const RULE_NAME: &str = "Zapret UI Telegram Proxy";
+
+        let _ = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={RULE_NAME}"),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+
+        let out = Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={RULE_NAME}"),
+                "dir=in",
+                "action=allow",
+                "protocol=TCP",
+                &format!("localport={port}"),
+                "profile=private",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Не удалось запустить netsh: {e}"))?;
+
+        if !out.status.success() {
+            let err_txt = crate::tools::decode_console_output(&out.stderr);
+            let out_txt = crate::tools::decode_console_output(&out.stdout);
+            let detail = if !err_txt.trim().is_empty() {
+                err_txt.trim().to_string()
+            } else {
+                out_txt.trim().to_string()
+            };
+            return Err(format!("Ошибка Windows Firewall: {detail}"));
+        }
+
+        Ok(format!(
+            "Порт TCP {port} открыт в Windows Firewall (частная сеть)"
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = is_admin;
+        Err("Настройка Windows Firewall поддерживается только на Windows.".to_string())
+    }
 }
 
 pub fn open_tg_proxy_link(link: &str) -> Result<(), String> {
@@ -191,6 +283,10 @@ pub struct TgProxyStats {
 impl TgProxyStats {
     pub fn reset(&self) {
         self.active_connections.store(0, Ordering::Relaxed);
+        self.reset_counters_keep_active();
+    }
+
+    pub fn reset_counters_keep_active(&self) {
         self.total_connections.store(0, Ordering::Relaxed);
         self.ws_connections.store(0, Ordering::Relaxed);
         self.cf_connections.store(0, Ordering::Relaxed);
@@ -206,6 +302,9 @@ pub struct TgProxyStatus {
     pub state: String, // "stopped" | "starting" | "running" | "error"
     pub port: u16,
     pub link: String,
+    pub allow_lan: bool,
+    pub lan_ip: Option<String>,
+    pub lan_link: Option<String>,
     pub error: Option<String>,
     pub active_connections: u64,
     pub total_connections: u64,
@@ -223,6 +322,9 @@ impl Default for TgProxyStatus {
             state: "stopped".to_string(),
             port: DEFAULT_PORT,
             link: String::new(),
+            allow_lan: false,
+            lan_ip: None,
+            lan_link: None,
             error: None,
             active_connections: 0,
             total_connections: 0,
@@ -242,7 +344,8 @@ struct ActiveServer {
 }
 
 pub struct TgProxyManager {
-    state: Mutex<(String, u16, String, Option<String>)>,
+    // (state, port, link, error, allow_lan, clean_secret)
+    state: Mutex<(String, u16, String, Option<String>, bool, String)>,
     server: Mutex<Option<ActiveServer>>,
     stats: Mutex<Arc<TgProxyStats>>,
     logs: Arc<Mutex<VecDeque<String>>>,
@@ -251,7 +354,14 @@ pub struct TgProxyManager {
 impl Default for TgProxyManager {
     fn default() -> Self {
         Self {
-            state: Mutex::new(("stopped".to_string(), DEFAULT_PORT, String::new(), None)),
+            state: Mutex::new((
+                "stopped".to_string(),
+                DEFAULT_PORT,
+                String::new(),
+                None,
+                false,
+                String::new(),
+            )),
             server: Mutex::new(None),
             stats: Mutex::new(Arc::new(TgProxyStats::default())),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
@@ -264,21 +374,43 @@ impl TgProxyManager {
         self.state.lock().unwrap().0 == "running"
     }
 
-    pub fn sync_stopped_config(&self, port: u16, secret: &str) {
+    pub fn sync_stopped_config(&self, port: u16, secret: &str, allow_lan: bool) {
         let mut st = self.state.lock().unwrap();
         if st.0 != "running" {
+            let clean = normalize_secret_hex(secret).unwrap_or_else(|_| secret.trim().to_lowercase());
             st.1 = port;
-            st.2 = build_tg_proxy_link(port, secret);
+            st.2 = build_tg_proxy_link(port, &clean);
+            st.4 = allow_lan;
+            st.5 = clean;
         }
     }
 
+    pub fn reset_stats(&self) -> TgProxyStatus {
+        let stats = Arc::clone(&self.stats.lock().unwrap());
+        stats.reset_counters_keep_active();
+        self.status()
+    }
+
     pub fn status(&self) -> TgProxyStatus {
-        let (state, port, link, error) = self.state.lock().unwrap().clone();
+        let (state, port, link, error, allow_lan, secret) = self.state.lock().unwrap().clone();
+        let (lan_ip, lan_link) = if allow_lan {
+            let ip = detect_lan_ipv4();
+            let l = ip
+                .as_deref()
+                .filter(|_| !secret.is_empty())
+                .map(|host| build_tg_proxy_link_for_host(host, port, &secret));
+            (ip, l)
+        } else {
+            (None, None)
+        };
         let stats = Arc::clone(&self.stats.lock().unwrap());
         TgProxyStatus {
             state,
             port,
             link,
+            allow_lan,
+            lan_ip,
+            lan_link,
             error,
             active_connections: stats.active_connections.load(Ordering::Relaxed),
             total_connections: stats.total_connections.load(Ordering::Relaxed),
@@ -332,7 +464,14 @@ impl TgProxyManager {
         cfg.ensure_secret();
         if let Err(err) = cfg.validate() {
             let link = build_tg_proxy_link(cfg.port, &cfg.secret);
-            *self.state.lock().unwrap() = ("error".to_string(), cfg.port, link, Some(err));
+            *self.state.lock().unwrap() = (
+                "error".to_string(),
+                cfg.port,
+                link,
+                Some(err),
+                cfg.allow_lan,
+                cfg.secret.clone(),
+            );
             return self.status();
         }
 
@@ -340,7 +479,14 @@ impl TgProxyManager {
             Ok(s) => s,
             Err(err) => {
                 let link = build_tg_proxy_link(cfg.port, &cfg.secret);
-                *self.state.lock().unwrap() = ("error".to_string(), cfg.port, link, Some(err));
+                *self.state.lock().unwrap() = (
+                    "error".to_string(),
+                    cfg.port,
+                    link,
+                    Some(err),
+                    cfg.allow_lan,
+                    cfg.secret.clone(),
+                );
                 return self.status();
             }
         };
@@ -348,13 +494,25 @@ impl TgProxyManager {
             Ok(m) => Arc::new(m),
             Err(err) => {
                 let link = build_tg_proxy_link(cfg.port, &cfg.secret);
-                *self.state.lock().unwrap() = ("error".to_string(), cfg.port, link, Some(err));
+                *self.state.lock().unwrap() = (
+                    "error".to_string(),
+                    cfg.port,
+                    link,
+                    Some(err),
+                    cfg.allow_lan,
+                    cfg.secret.clone(),
+                );
                 return self.status();
             }
         };
 
         let link = build_tg_proxy_link(cfg.port, &cfg.secret);
-        let addr = format!("127.0.0.1:{}", cfg.port);
+        let bind_host = if cfg.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let addr = format!("{bind_host}:{}", cfg.port);
         let listener = match TcpListener::bind(&addr).await {
             Ok(l) => l,
             Err(err) => {
@@ -363,7 +521,14 @@ impl TgProxyManager {
                     cfg.port
                 );
                 Self::append_log_to(&self.logs, msg.clone());
-                *self.state.lock().unwrap() = ("error".to_string(), cfg.port, link, Some(msg));
+                *self.state.lock().unwrap() = (
+                    "error".to_string(),
+                    cfg.port,
+                    link,
+                    Some(msg),
+                    cfg.allow_lan,
+                    cfg.secret.clone(),
+                );
                 return self.status();
             }
         };
@@ -395,7 +560,8 @@ impl TgProxyManager {
         };
 
         log_fn(format!(
-            "TG Proxy запущен на {addr} (CF={}, H2={}, Workers={})",
+            "TG Proxy запущен на {addr} (LAN={}, CF={}, H2={}, Workers={})",
+            if cfg.allow_lan { "вкл" } else { "выкл" },
             if enable_cf { "вкл" } else { "выкл" },
             if enable_h2 { "вкл" } else { "выкл" },
             worker_domains.len()
@@ -488,7 +654,14 @@ impl TgProxyManager {
         });
 
         *self.server.lock().unwrap() = Some(ActiveServer { stop_tx, task });
-        *self.state.lock().unwrap() = ("running".to_string(), cfg.port, link, None);
+        *self.state.lock().unwrap() = (
+            "running".to_string(),
+            cfg.port,
+            link,
+            None,
+            cfg.allow_lan,
+            cfg.secret,
+        );
         self.status()
     }
 
@@ -833,6 +1006,7 @@ mod tests {
             enable_h2_media: false,
             cf_user_domains: Vec::new(),
             cf_worker_domains: Vec::new(),
+            allow_lan: false,
         };
 
         let started = mgr.start_async(cfg).await;
@@ -869,5 +1043,32 @@ mod tests {
             final_active = mgr.status().active_connections;
         }
         assert_eq!(final_active, 0);
+    }
+
+    #[test]
+    fn build_tg_proxy_link_for_host_works() {
+        let link =
+            build_tg_proxy_link_for_host("192.168.1.42", 1443, "DD0102030405060708090A0B0C0D0E0F10");
+        assert_eq!(
+            link,
+            "tg://proxy?server=192.168.1.42&port=1443&secret=dd0102030405060708090a0b0c0d0e0f10"
+        );
+    }
+
+    #[test]
+    fn reset_counters_keep_active_preserves_active_count() {
+        let mgr = TgProxyManager::default();
+        {
+            let stats = Arc::clone(&mgr.stats.lock().unwrap());
+            stats.active_connections.store(3, Ordering::Relaxed);
+            stats.total_connections.store(12, Ordering::Relaxed);
+            stats.ws_connections.store(7, Ordering::Relaxed);
+            stats.bytes_down.store(4096, Ordering::Relaxed);
+        }
+        let st = mgr.reset_stats();
+        assert_eq!(st.active_connections, 3);
+        assert_eq!(st.total_connections, 0);
+        assert_eq!(st.ws_connections, 0);
+        assert_eq!(st.bytes_down, 0);
     }
 }

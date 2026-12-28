@@ -1,5 +1,9 @@
 use crate::admin;
-use crate::autotest::{spawn_autotest, AutotestController, AutotestFinished, AutotestProgress};
+use crate::autotest::{
+    select_fast_top_strategies, spawn_autotest, AutotestController, AutotestFinished, AutotestMode,
+    AutotestProgress,
+};
+use crate::backup::{export_backup, import_backup};
 use crate::bundled::{ensure_bundled_ready, find_bundled_source, BUNDLED_VERSION};
 use crate::config::{
     app_config_dir, app_local_data_dir, auto_detect_zapret_dir, load_config, save_config,
@@ -11,13 +15,17 @@ use crate::filters::{
 };
 use crate::integrity::{hash_store_path_from_config, sha256_file_hex, verify_before_launch};
 use crate::lists::{
-    add_user_list_entries_batch, add_user_list_entry, read_user_list, save_user_list,
-    AddListEntryOutcome, BatchAddListOutcome, UserListData,
+    add_user_list_entries_batch, add_user_list_entry, read_probeable_user_domains, read_user_list,
+    save_user_list, AddListEntryOutcome, BatchAddListOutcome, UserListData,
 };
 use crate::probe::{self, CustomSiteCheck, ServicesProbeResult};
 use crate::process::{start_process, ProcessExitCallback, ProcessManager, ProcessStatus};
 use crate::strategy::{parse_strategy_bat, scan_strategies, StrategyItem};
-use crate::tg_proxy::{build_tg_proxy_link, open_tg_proxy_link, TgProxyConfig, TgProxyManager, TgProxyStatus};
+use crate::tg_proxy::transport::{probe_tg_routes, TgRouteProbeReport};
+use crate::tg_proxy::{
+    build_tg_proxy_link, ensure_tg_proxy_firewall_rule, open_tg_proxy_link, TgProxyConfig,
+    TgProxyManager, TgProxyStatus,
+};
 use crate::tools::{
     apply_diagnostic_fix, check_app_update, check_zapret_update, clear_discord_cache,
     download_app_installer, read_local_zapret_version, run_diagnostics, update_ipset_from_github,
@@ -42,6 +50,8 @@ pub struct InitialSnapshot {
     pub auto_start_bypass: bool,
     pub start_minimized: bool,
     pub auto_recover_bypass: bool,
+    pub tray_notifications: bool,
+    pub autotest_include_user_sites: bool,
     pub autostart_with_windows: bool,
     pub autotest_results: BTreeMap<String, StrategyAutotestScore>,
     pub strategies: Vec<StrategyItem>,
@@ -119,7 +129,10 @@ pub enum UiEvent {
         refresh_services: bool,
     },
     DiscordCacheCleared(Result<ActionResult, String>),
-    ZapretUpdateChecked(Result<UpdateCheckResult, String>),
+    ZapretUpdateChecked {
+        silent: bool,
+        result: Result<UpdateCheckResult, String>,
+    },
     ZapretUpdated {
         result: Result<ActionResult, String>,
         snapshot: Option<InitialSnapshot>,
@@ -139,6 +152,10 @@ pub enum UiEvent {
     AutostartUpdated(Result<bool, String>),
     TgProxyChanged(TgProxyStatus),
     TgProxyConfigSaved(Result<(TgProxyConfig, TgProxyStatus), String>),
+    TgRoutesProbed(TgRouteProbeReport),
+    TgFirewallUpdated(Result<String, String>),
+    BackupExported(Result<String, String>),
+    BackupImported(Result<(String, InitialSnapshot), String>),
     Toast {
         message: String,
         is_error: bool,
@@ -186,7 +203,11 @@ impl AppCore {
         let (ui_tx, ui_rx) = mpsc::channel();
 
         let tg_proxy = Arc::new(TgProxyManager::default());
-        tg_proxy.sync_stopped_config(loaded.tg_proxy.port, &loaded.tg_proxy.secret);
+        tg_proxy.sync_stopped_config(
+            loaded.tg_proxy.port,
+            &loaded.tg_proxy.secret,
+            loaded.tg_proxy.allow_lan,
+        );
 
         let core = Arc::new(Self {
             rt,
@@ -230,6 +251,20 @@ impl AppCore {
             message: message.into(),
             is_error,
         });
+    }
+
+    pub fn notify_if_hidden(&self, title: &str, body: &str, is_error: bool) {
+        let enabled = self.config.lock().unwrap().tray_notifications;
+        if !enabled {
+            return;
+        }
+        let hidden = !self.window_visible.load(Ordering::SeqCst)
+            || self.window_minimized.load(Ordering::SeqCst);
+        if hidden {
+            if let Some(tray) = self.tray.get() {
+                tray.notify(title.to_string(), body.to_string(), is_error);
+            }
+        }
     }
 
     pub fn wake_window_show(&self) {
@@ -278,6 +313,13 @@ impl AppCore {
         Arc::new(move |status: ProcessStatus| {
             if let Some(core) = weak.upgrade() {
                 if !core.autotest.running.load(Ordering::SeqCst) {
+                    if status.state == "error" {
+                        let detail = status
+                            .error
+                            .as_deref()
+                            .unwrap_or("Процесс обхода неожиданно завершился");
+                        core.notify_if_hidden("Zapret UI — сбой обхода", detail, true);
+                    }
                     core.sync_tray();
                     core.emit(UiEvent::ProcessChanged {
                         status,
@@ -297,6 +339,8 @@ impl AppCore {
         let auto_start_bypass = cfg.auto_start_bypass;
         let start_minimized = cfg.start_minimized;
         let auto_recover_bypass = cfg.auto_recover_bypass;
+        let tray_notifications = cfg.tray_notifications;
+        let autotest_include_user_sites = cfg.autotest_include_user_sites;
         let autotest_results = cfg.last_autotest_results.clone();
         let mut tg_proxy_config = cfg.tg_proxy.clone();
         if tg_proxy_config.ensure_secret() {
@@ -310,6 +354,11 @@ impl AppCore {
             .map(read_local_zapret_version)
             .unwrap_or_else(|| BUNDLED_VERSION.to_string());
         let process = self.process.lock().unwrap().status();
+        self.tg_proxy.sync_stopped_config(
+            tg_proxy_config.port,
+            &tg_proxy_config.secret,
+            tg_proxy_config.allow_lan,
+        );
         let mut tg_proxy_status = self.tg_proxy.status();
         if tg_proxy_status.link.is_empty() {
             tg_proxy_status.port = tg_proxy_config.port;
@@ -328,6 +377,8 @@ impl AppCore {
             auto_start_bypass,
             start_minimized,
             auto_recover_bypass,
+            tray_notifications,
+            autotest_include_user_sites,
             autostart_with_windows: crate::autostart::is_autostart_enabled(),
             autotest_results,
             strategies,
@@ -465,12 +516,130 @@ impl AppCore {
             let status = if core.tg_proxy.is_running() {
                 core.tg_proxy.start_async(next_cfg.clone()).await
             } else {
-                core.tg_proxy
-                    .sync_stopped_config(next_cfg.port, &next_cfg.secret);
+                core.tg_proxy.sync_stopped_config(
+                    next_cfg.port,
+                    &next_cfg.secret,
+                    next_cfg.allow_lan,
+                );
                 core.tg_proxy.status()
             };
             core.sync_tray();
             core.emit(UiEvent::TgProxyConfigSaved(Ok((next_cfg, status))));
+        });
+    }
+
+    pub fn reset_tg_proxy_stats(&self) -> TgProxyStatus {
+        self.tg_proxy.reset_stats()
+    }
+
+    pub fn spawn_probe_tg_routes(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let cfg = core.config.lock().unwrap().tg_proxy.clone();
+            let report = probe_tg_routes(cfg).await;
+            core.emit(UiEvent::TgRoutesProbed(report));
+        });
+    }
+
+    pub fn spawn_open_tg_firewall(self: &Arc<Self>, port: u16) {
+        let core = Arc::clone(self);
+        let is_admin = self.is_admin;
+        self.rt.spawn(async move {
+            let res =
+                tokio::task::spawn_blocking(move || ensure_tg_proxy_firewall_rule(port, is_admin))
+                    .await
+                    .map_err(|e| format!("Ошибка настройки Windows Firewall: {e}"))
+                    .and_then(|r| r);
+            core.emit(UiEvent::TgFirewallUpdated(res));
+        });
+    }
+
+    pub fn spawn_export_backup(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let dest = tokio::task::spawn_blocking(|| {
+                rfd::FileDialog::new()
+                    .set_title("Экспорт резервной копии Zapret UI")
+                    .set_file_name("zapret-ui-backup.json")
+                    .add_filter("JSON backup", &["json"])
+                    .save_file()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(path) = dest else {
+                core.emit(UiEvent::BackupExported(Err(String::new())));
+                return;
+            };
+            let cfg = core.config.lock().unwrap().clone();
+            let dir = core.current_effective_dir();
+            let res = tokio::task::spawn_blocking(move || {
+                export_backup(&cfg, dir.as_deref(), &path)
+            })
+            .await
+            .map_err(|e| format!("Ошибка экспорта настроек: {e}"))
+            .and_then(|r| r);
+            core.emit(UiEvent::BackupExported(res));
+        });
+    }
+
+    pub fn spawn_import_backup(self: &Arc<Self>) {
+        let core = Arc::clone(self);
+        self.rt.spawn(async move {
+            let picked = tokio::task::spawn_blocking(|| {
+                rfd::FileDialog::new()
+                    .set_title("Импорт резервной копии Zapret UI")
+                    .add_filter("JSON backup", &["json"])
+                    .pick_file()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(path) = picked else {
+                core.emit(UiEvent::BackupImported(Err(String::new())));
+                return;
+            };
+
+            let cfg_path = core.config_path.clone();
+            let bundled = core.bundled_dir.clone();
+            let fallback_dir = core.current_effective_dir();
+            let import_res = tokio::task::spawn_blocking(move || {
+                import_backup(
+                    &path,
+                    &cfg_path,
+                    bundled.as_deref(),
+                    fallback_dir.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("Ошибка импорта настроек: {e}"))
+            .and_then(|r| r);
+
+            match import_res {
+                Ok((new_cfg, lists_count)) => {
+                    {
+                        let mut cfg = core.config.lock().unwrap();
+                        *cfg = new_cfg.clone();
+                    }
+                    let _op = core.tg_proxy_op_lock.lock().await;
+                    if core.tg_proxy.is_running() {
+                        let _ = core.tg_proxy.start_async(new_cfg.tg_proxy.clone()).await;
+                    } else {
+                        core.tg_proxy.sync_stopped_config(
+                            new_cfg.tg_proxy.port,
+                            &new_cfg.tg_proxy.secret,
+                            new_cfg.tg_proxy.allow_lan,
+                        );
+                    }
+                    core.sync_tray();
+                    let snap = core.initial_snapshot();
+                    let msg = format!(
+                        "Настройки восстановлены (списков: {lists_count})"
+                    );
+                    core.emit(UiEvent::BackupImported(Ok((msg, snap))));
+                }
+                Err(err) => core.emit(UiEvent::BackupImported(Err(err))),
+            }
         });
     }
 
@@ -505,6 +674,7 @@ impl AppCore {
                     "Нет прав администратора. Нажмите «Запустить от админа» для работы драйвера WinDivert."
                         .to_string(),
                 ),
+                started_at: None,
             };
         }
         if let Err(err) = self.verify_launch_integrity(dir) {
@@ -580,6 +750,20 @@ impl AppCore {
     pub fn set_auto_recover_bypass(&self, enabled: bool) -> Result<bool, String> {
         let mut cfg = self.config.lock().unwrap();
         cfg.auto_recover_bypass = enabled;
+        save_config(&self.config_path, &cfg)?;
+        Ok(enabled)
+    }
+
+    pub fn set_tray_notifications(&self, enabled: bool) -> Result<bool, String> {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.tray_notifications = enabled;
+        save_config(&self.config_path, &cfg)?;
+        Ok(enabled)
+    }
+
+    pub fn set_autotest_include_user_sites(&self, enabled: bool) -> Result<bool, String> {
+        let mut cfg = self.config.lock().unwrap();
+        cfg.autotest_include_user_sites = enabled;
         save_config(&self.config_path, &cfg)?;
         Ok(enabled)
     }
@@ -780,7 +964,9 @@ impl AppCore {
                     "Обход автоматически перезапущен после обрыва связи".to_string()
                 };
 
+                let is_err = status.state == "error";
                 let refresh_services = status.state == "running";
+                core.notify_if_hidden("Zapret UI — автовосстановление", &message, is_err);
                 core.emit(UiEvent::AutoRecoveryNotice {
                     message,
                     status,
@@ -860,7 +1046,7 @@ impl AppCore {
             return;
         }
         let core = Arc::clone(self);
-        if let Err(err) = core.start_autotest() {
+        if let Err(err) = core.start_autotest(AutotestMode::Full) {
             core.wake_window_show();
             let strat = core.config.lock().unwrap().last_strategy.clone();
             let st = core.process.lock().unwrap().set_error(strat, err);
@@ -921,6 +1107,7 @@ impl AppCore {
                             "Папка со стратегиями zapret не найдена. Выберите её вручную."
                                 .to_string(),
                         ),
+                        started_at: None,
                     };
                     core.emit(UiEvent::ProcessChanged {
                         status: st,
@@ -939,6 +1126,7 @@ impl AppCore {
                         engine: None,
                         pid: None,
                         error: Some("Выберите стратегию для запуска.".to_string()),
+                        started_at: None,
                     };
                     core.emit(UiEvent::ProcessChanged {
                         status: st,
@@ -1226,7 +1414,7 @@ impl AppCore {
         });
     }
 
-    pub fn start_autotest(self: &Arc<Self>) -> Result<usize, String> {
+    pub fn start_autotest(self: &Arc<Self>, mode: AutotestMode) -> Result<usize, String> {
         if !self.is_admin {
             return Err(
                 "Для автоподбора стратегий нужны права администратора (для драйвера WinDivert)."
@@ -1239,10 +1427,36 @@ impl AppCore {
             .ok_or_else(|| "Папка со стратегиями zapret не найдена.".to_string())?;
         validate_zapret_dir(&zapret_dir)?;
         self.verify_launch_integrity(&zapret_dir)?;
-        let strategies = scan_strategies(&zapret_dir)?;
-        if strategies.is_empty() {
+        let all_strategies = scan_strategies(&zapret_dir)?;
+        if all_strategies.is_empty() {
             return Err("Не найдено ни одной стратегии для проверки.".to_string());
         }
+
+        let (include_user_sites, saved_results, current_strat) = {
+            let cfg = self.config.lock().unwrap();
+            (
+                cfg.autotest_include_user_sites,
+                cfg.last_autotest_results.clone(),
+                cfg.last_strategy.clone(),
+            )
+        };
+        let (strategies, merge_results) = match mode {
+            AutotestMode::Full => (all_strategies, false),
+            AutotestMode::FastTop5 => (
+                select_fast_top_strategies(
+                    &all_strategies,
+                    &saved_results,
+                    current_strat.as_deref(),
+                    5,
+                ),
+                true,
+            ),
+        };
+        let extra_domains = if include_user_sites {
+            read_probeable_user_domains(&zapret_dir, 4)
+        } else {
+            Vec::new()
+        };
 
         let op_guard = self
             .process_op_lock
@@ -1272,6 +1486,9 @@ impl AppCore {
         let core_fin = Arc::clone(self);
         let on_finished = Arc::new(move |fin: AutotestFinished| {
             // Всегда синхронизируем системный трей после завершения автоподбора!
+            if !fin.cancelled {
+                core_fin.notify_if_hidden("Zapret UI — автоподбор завершён", &fin.message, !fin.applied);
+            }
             core_fin.sync_tray();
             core_fin.emit(UiEvent::AutotestFinished(fin));
         });
@@ -1282,6 +1499,8 @@ impl AppCore {
             self.rt.handle().clone(),
             zapret_dir,
             strategies,
+            extra_domains,
+            merge_results,
             self.config_path.clone(),
             Arc::clone(&self.config),
             Arc::clone(&self.process),
@@ -1647,14 +1866,28 @@ impl AppCore {
         });
     }
 
-    pub fn spawn_check_zapret_update(self: &Arc<Self>) {
+    pub fn spawn_check_zapret_update(self: &Arc<Self>, silent: bool) {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
             let res = match core.current_effective_dir() {
                 None => Err("Папка zapret не найдена.".to_string()),
                 Some(dir) => check_zapret_update(&dir).await,
             };
-            core.emit(UiEvent::ZapretUpdateChecked(res));
+            if silent {
+                if let Ok(ref upd) = res {
+                    if upd.update_available {
+                        core.notify_if_hidden(
+                            "Zapret UI — обновление стратегий",
+                            &format!("Доступен пакет Flowseal v{}", upd.latest_version),
+                            false,
+                        );
+                    }
+                }
+            }
+            core.emit(UiEvent::ZapretUpdateChecked {
+                silent,
+                result: res,
+            });
         });
     }
 
@@ -1783,6 +2016,17 @@ impl AppCore {
         let core = Arc::clone(self);
         self.rt.spawn(async move {
             let res = check_app_update().await;
+            if silent {
+                if let Ok(ref upd) = res {
+                    if upd.update_available {
+                        core.notify_if_hidden(
+                            "Zapret UI — обновление приложения",
+                            &format!("Доступна новая версия v{}", upd.latest_version),
+                            false,
+                        );
+                    }
+                }
+            }
             core.emit(UiEvent::AppUpdateChecked { silent, result: res });
         });
     }

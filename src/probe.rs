@@ -30,6 +30,8 @@ pub struct StrategyProbeResult {
     pub discord: ServiceCheck,
     pub youtube: ServiceCheck,
     pub ytimg_ok: bool,
+    pub custom_sites_ok: usize,
+    pub custom_sites_total: usize,
 }
 
 impl StrategyProbeResult {
@@ -107,7 +109,7 @@ pub async fn check_services() -> ServicesProbeResult {
     ServicesProbeResult { discord, youtube }
 }
 
-pub async fn probe_for_autotest() -> StrategyProbeResult {
+pub async fn probe_for_autotest(extra_domains: &[String]) -> StrategyProbeResult {
     let client = match build_client(3, 2) {
         Ok(c) => c,
         Err(err_msg) => {
@@ -121,20 +123,45 @@ pub async fn probe_for_autotest() -> StrategyProbeResult {
                 discord: failed.clone(),
                 youtube: failed,
                 ytimg_ok: false,
+                custom_sites_ok: 0,
+                custom_sites_total: extra_domains.len().min(4),
             };
         }
     };
 
-    let (discord, youtube, ytimg) = tokio::join!(
+    let custom_list: Vec<String> = extra_domains.iter().take(4).cloned().collect();
+    let custom_sites_total = custom_list.len();
+    let client_for_custom = client.clone();
+    let custom_fut = async move {
+        let mut set = tokio::task::JoinSet::new();
+        for domain in custom_list {
+            let c = client_for_custom.clone();
+            set.spawn(async move {
+                probe_endpoint(&c, &format!("https://{domain}")).await.status == "online"
+            });
+        }
+        let mut ok_count = 0usize;
+        while let Some(res) = set.join_next().await {
+            if matches!(res, Ok(true)) {
+                ok_count += 1;
+            }
+        }
+        ok_count
+    };
+
+    let (discord, youtube, ytimg, custom_sites_ok) = tokio::join!(
         probe_endpoint(&client, "https://discord.com/api/v10/gateway"),
         probe_endpoint(&client, "https://www.youtube.com/generate_204"),
         probe_endpoint(&client, "https://i.ytimg.com/generate_204"),
+        custom_fut,
     );
 
     StrategyProbeResult {
         discord,
         youtube,
         ytimg_ok: ytimg.status == "online",
+        custom_sites_ok,
+        custom_sites_total,
     }
 }
 

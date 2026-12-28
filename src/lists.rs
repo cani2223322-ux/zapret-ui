@@ -290,6 +290,39 @@ pub fn format_entries_count(n: usize) -> String {
     format!("{n} {word}")
 }
 
+/// Читает до `limit` валидных доменов из `list-general-user.txt` для проверки в автоподборе.
+pub fn read_probeable_user_domains(zapret_dir: &Path, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok((_, path)) = resolve_list_file(zapret_dir, "general") else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.eq_ignore_ascii_case("domain.example.abc")
+        {
+            continue;
+        }
+        if let Ok(domain) = crate::probe::normalize_probe_domain(trimmed) {
+            if seen.insert(domain.clone()) {
+                out.push(domain);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
