@@ -217,3 +217,15 @@
   - Создан тег `v0.7.0`, отправлены ветка и тег в `origin`, опубликован GitHub Release `v0.7.0` с 4 подписанными ассетами.
 - Осталось / next steps:
   - При желании проверить автообновление с установленной `v0.6.0` до `v0.7.0` и протестировать TG Proxy (включая LAN/QR) в живом клиенте.
+
+## 2026-12-31 (выпуск) — Патч-релиз Zapret UI v0.7.1 (WinDivert FWP_E_IN_USE)
+- Сделано:
+  - Исправлена обработка ошибки `windivert: error opening filter: The object is referenced by other objects so cannot be deleted.` (`FWP_E_IN_USE`).
+  - `src/process.rs`: точная классификация ошибок `WinDivert` (`classify_child_failure` — различает `FWP_E_IN_USE`, `marked for deletion`, блокировку/удаление драйвера антивирусом, остановленный `BFE`, блокировку античитом Vanguard/FACEIT и отсутствие прав), однократный автосброс и повторная попытка запуска при `is_recoverable_windivert_error` (+ 2 новых unit-теста).
+  - `src/tools.rs`, `src/backend.rs`: `reset_windivert_driver()`, пункт «Драйвер WinDivert» в «Диагностике системы» и кнопка **«Сбросить»** (`reset_windivert`, с остановкой собственного процесса под `process_op_lock`).
+  - `installer/zapret-ui.nsi`: очистка служб `WinDivert` и `WinDivert14` при обновлении и удалении.
+  - Поднята версия до `0.7.1` (`Cargo.toml`, `Cargo.lock`, `build.rs`, `installer/zapret-ui.nsi`), обновлён `CHANGELOG.md`.
+  - Проверки: `cargo check --all-targets` (0 ошибок, 0 предупреждений), `cargo test` (**53/53** passed, 1 ignored), `dumpbin /DEPENDENTS` — только системные DLL Windows.
+  - Собран NSIS-установщик `Zapret UI_0.7.1_x64-setup.exe` (**6.32 MiB**, SHA-256 `a959feb2e2c11c48f6269ae64ef1a3e4219e2573951bb429ff2b5e6ae8c192da`), подписан ключом Ed25519 (`VERIFIED OK` для `.exe.sig` и `SHA256SUMS.txt.sig`), создан тег `v0.7.1` и опубликован GitHub Release `v0.7.1`.
+- Осталось / next steps:
+  - Обновиться с `v0.7.0` до `v0.7.1` через автообновление (или вручную из релиза) и проверить запуск стратегии `ALT3`.

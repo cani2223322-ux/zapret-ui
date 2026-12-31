@@ -1858,15 +1858,36 @@ impl AppCore {
     pub fn spawn_apply_diagnostic_fix(self: &Arc<Self>, action: String) {
         let core = Arc::clone(self);
         let is_admin = self.is_admin;
+        let is_reset_wd = action.trim() == "reset_windivert";
         let rerun_diagnostics = !matches!(
             action.trim(),
             "open_proxy_settings" | "open_network_settings"
         );
         self.rt.spawn(async move {
+            let _op_guard = if is_reset_wd {
+                let guard = core.process_op_lock.lock().await;
+                let was_running = core.process.lock().unwrap().status().state == "running";
+                if was_running {
+                    let proc_arc = Arc::clone(&core.process);
+                    let st = tokio::task::spawn_blocking(move || proc_arc.lock().unwrap().stop())
+                        .await
+                        .unwrap_or_default();
+                    core.sync_tray();
+                    core.emit(UiEvent::ProcessChanged {
+                        status: st,
+                        refresh_services: false,
+                    });
+                }
+                Some(guard)
+            } else {
+                None
+            };
+
             let res = tokio::task::spawn_blocking(move || apply_diagnostic_fix(&action, is_admin))
                 .await
                 .map_err(|e| format!("Ошибка выполнения исправления: {e}"))
                 .and_then(|r| r);
+            drop(_op_guard);
             core.emit(UiEvent::DiagnosticFixApplied {
                 result: res,
                 rerun_diagnostics,
@@ -1879,6 +1900,7 @@ impl AppCore {
         self.rt.spawn(async move {
             let dir = core.current_effective_dir();
             let is_admin = core.is_admin;
+            let own_running = core.process.lock().unwrap().status().state == "running";
             let is_bundled = dir
                 .as_deref()
                 .map(|d| core.is_using_bundled_mode(d))
@@ -1886,7 +1908,13 @@ impl AppCore {
             let store_path = hash_store_path_from_config(&core.config_path);
             let (local_res, dns_item, voice_item) = tokio::join!(
                 tokio::task::spawn_blocking(move || {
-                    run_diagnostics(dir.as_deref(), is_admin, is_bundled, Some(&store_path))
+                    run_diagnostics(
+                        dir.as_deref(),
+                        is_admin,
+                        is_bundled,
+                        Some(&store_path),
+                        own_running,
+                    )
                 }),
                 probe::check_dns_spoofing(),
                 probe::check_discord_voice_diagnostic(),

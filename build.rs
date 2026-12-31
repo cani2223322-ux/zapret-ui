@@ -106,7 +106,7 @@ fn embed_windows_resources() {
         "requireAdministrator"
     };
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.0".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.7.1".to_string());
     let manifest = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

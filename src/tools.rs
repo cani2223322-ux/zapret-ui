@@ -46,12 +46,15 @@ const ALLOWED_BYPASS_SERVICES: &[&str] = &[
     "zapret",
 ];
 
+const WINDIVERT_SERVICES: &[&str] = &["WinDivert", "WinDivert14", "WinDivert1.4"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DiagnosticFixKind {
     EnableTcpTimestamps,
     OpenProxySettings,
     OpenNetworkSettings,
     StartBfe,
+    ResetWinDivert,
     StopBypassServices(Vec<String>),
 }
 
@@ -62,6 +65,7 @@ fn parse_diagnostic_fix_action(action: &str) -> Result<DiagnosticFixKind, String
         "open_proxy_settings" => Ok(DiagnosticFixKind::OpenProxySettings),
         "open_network_settings" => Ok(DiagnosticFixKind::OpenNetworkSettings),
         "start_bfe" => Ok(DiagnosticFixKind::StartBfe),
+        "reset_windivert" => Ok(DiagnosticFixKind::ResetWinDivert),
         _ => {
             if let Some(rest) = trimmed.strip_prefix("stop_bypass_services:") {
                 let mut services = Vec::new();
@@ -224,6 +228,7 @@ pub fn run_diagnostics(
     is_admin: bool,
     is_bundled_mode: bool,
     hash_store_path: Option<&Path>,
+    own_process_running: bool,
 ) -> DiagnosticsReport {
     let mut items: Vec<DiagnosticItem> = Vec::new();
 
@@ -402,6 +407,75 @@ pub fn run_diagnostics(
                 bypass_conflicts.join(",")
             )),
             fix_label: Some("Остановить".into()),
+        }
+    });
+
+    // 6.5. Драйвер WinDivert и зависшие процессы обхода
+    let mut orphan_engines: Vec<&str> = Vec::new();
+    for proc_name in ["goodbyedpi.exe", "winws.exe"] {
+        if tasks.contains(proc_name) {
+            orphan_engines.push(proc_name);
+        }
+    }
+    if !own_process_running && tasks.contains("winws2.exe") {
+        orphan_engines.push("winws2.exe");
+    }
+
+    let mut stuck_wd_svcs: Vec<String> = Vec::new();
+    if !own_process_running {
+        for svc in WINDIVERT_SERVICES {
+            if let Ok((ok, out)) = run_silent_status("sc", &["query", svc]) {
+                let up = out.to_uppercase();
+                let exists = ok && !up.contains("1060");
+                let active_or_pending = exists
+                    && (up.contains("RUNNING")
+                        || up.contains("STOP_PENDING")
+                        || up.contains("START_PENDING"));
+                if active_or_pending {
+                    let state_tag = if up.contains("STOP_PENDING") {
+                        "STOP_PENDING"
+                    } else if up.contains("START_PENDING") {
+                        "START_PENDING"
+                    } else {
+                        "RUNNING"
+                    };
+                    stuck_wd_svcs.push(format!("{svc} ({state_tag})"));
+                }
+            }
+        }
+    }
+
+    items.push(if orphan_engines.is_empty() && stuck_wd_svcs.is_empty() {
+        DiagnosticItem {
+            id: "windivert_drv".into(),
+            title: "Драйвер WinDivert".into(),
+            status: "ok".into(),
+            detail: if own_process_running {
+                "Активен (используется текущим обходом)".into()
+            } else {
+                "Свободен (зависших служб и процессов не найдено)".into()
+            },
+            fix_action: None,
+            fix_label: None,
+        }
+    } else {
+        let mut parts = Vec::new();
+        if !orphan_engines.is_empty() {
+            parts.push(format!("процессы: {}", orphan_engines.join(", ")));
+        }
+        if !stuck_wd_svcs.is_empty() {
+            parts.push(format!("службы: {}", stuck_wd_svcs.join(", ")));
+        }
+        DiagnosticItem {
+            id: "windivert_drv".into(),
+            title: "Драйвер WinDivert".into(),
+            status: "warn".into(),
+            detail: format!(
+                "Занят при выключенном обходе ({}). Нажмите «Сбросить».",
+                parts.join("; ")
+            ),
+            fix_action: Some("reset_windivert".into()),
+            fix_label: Some("Сбросить".into()),
         }
     });
 
@@ -1023,6 +1097,52 @@ pub async fn download_app_installer(updates_dir: Option<&Path>) -> Result<Verifi
     })
 }
 
+/// Останавливает зависшие процессы обхода и сбрасывает службы драйвера WinDivert.
+pub fn reset_windivert_driver(kill_orphan_engines: bool) -> Result<String, String> {
+    if kill_orphan_engines {
+        for exe in ["winws2.exe", "winws.exe", "goodbyedpi.exe"] {
+            let _ = run_silent("taskkill", &["/F", "/IM", exe]);
+        }
+    }
+
+    for svc in WINDIVERT_SERVICES {
+        let exists = run_silent_status("sc", &["query", svc])
+            .map(|(ok, out)| ok && !out.contains("1060"))
+            .unwrap_or(false);
+        if exists {
+            let _ = run_silent_status("sc", &["stop", svc]);
+            let _ = run_silent_status("sc", &["delete", svc]);
+        }
+    }
+
+    std::thread::sleep(std::time::Duration::from_millis(350));
+
+    let mut still_busy = false;
+    for attempt in 0..4 {
+        still_busy = run_silent_status("sc", &["query", "WinDivert"])
+            .map(|(ok, out)| {
+                if !ok || out.contains("1060") {
+                    return false;
+                }
+                let up = out.to_uppercase();
+                up.contains("RUNNING") || up.contains("STOP_PENDING")
+            })
+            .unwrap_or(false);
+        if !still_busy {
+            break;
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    if still_busy {
+        Ok("Служба WinDivert всё ещё удерживается ядром Windows (STOP_PENDING) — перезагрузите ПК.".to_string())
+    } else {
+        Ok("Драйвер WinDivert сброшен — можно запускать обход.".to_string())
+    }
+}
+
 /// Применяет безопасное исправление для одного пункта диагностики по строгому allowlist.
 pub fn apply_diagnostic_fix(action: &str, is_admin: bool) -> Result<ActionResult, String> {
     match parse_diagnostic_fix_action(action)? {
@@ -1093,6 +1213,13 @@ pub fn apply_diagnostic_fix(action: &str, is_admin: bool) -> Result<ActionResult
                     Err(format!("Не удалось запустить службу BFE: {detail}"))
                 }
             }
+        }
+        DiagnosticFixKind::ResetWinDivert => {
+            if !is_admin {
+                return Err("Для сброса драйвера WinDivert нужны права администратора.".to_string());
+            }
+            let message = reset_windivert_driver(true)?;
+            Ok(ActionResult { ok: true, message })
         }
         DiagnosticFixKind::StopBypassServices(services) => {
             if !is_admin {
@@ -1355,6 +1482,10 @@ mod tests {
         assert_eq!(
             parse_diagnostic_fix_action("start_bfe").unwrap(),
             DiagnosticFixKind::StartBfe
+        );
+        assert_eq!(
+            parse_diagnostic_fix_action("reset_windivert").unwrap(),
+            DiagnosticFixKind::ResetWinDivert
         );
         assert_eq!(
             parse_diagnostic_fix_action("stop_bypass_services:goodbyedpi,winws2").unwrap(),

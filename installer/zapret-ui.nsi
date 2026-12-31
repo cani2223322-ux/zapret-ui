@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.7.0"
+  !define APP_VERSION "0.7.1"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\target\release\bundle\nsis\Zapret UI_${APP_VERSION}_x64-setup.exe"
@@ -90,6 +90,14 @@ Section "Основная программа" SecMain
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM winws.exe'
   Pop $0
+  nsExec::ExecToLog 'sc stop WinDivert'
+  Pop $0
+  nsExec::ExecToLog 'sc delete WinDivert'
+  Pop $0
+  nsExec::ExecToLog 'sc stop WinDivert14'
+  Pop $0
+  nsExec::ExecToLog 'sc delete WinDivert14'
+  Pop $0
   Sleep 350
 
   ; Мягкая очистка старой per-user установки Tauri (v0.1–v0.4), НЕ трогая com.zapretui.app
@@ -162,6 +170,14 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /F /IM winws2.exe'
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM winws.exe'
+  Pop $0
+  nsExec::ExecToLog 'sc stop WinDivert'
+  Pop $0
+  nsExec::ExecToLog 'sc delete WinDivert'
+  Pop $0
+  nsExec::ExecToLog 'sc stop WinDivert14'
+  Pop $0
+  nsExec::ExecToLog 'sc delete WinDivert14'
   Pop $0
   nsExec::ExecToLog 'schtasks /Delete /TN ZapretUI_AutoStart /F'
   Pop $0

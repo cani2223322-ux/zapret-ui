@@ -302,89 +302,127 @@ pub fn start_process(
         };
     }
 
-    let mut cmd = Command::new(&parsed.executable);
-    cmd.args(&parsed.args)
-        .current_dir(&parsed.working_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let is_admin = crate::admin::is_elevated();
+    let (mut child, stdout_buf, stderr_buf, job) = {
+        let mut selected: Option<(
+            Child,
+            PipeTailBuf,
+            PipeTailBuf,
+            Option<JobObject>,
+        )> = None;
+        let mut last_status: Option<ProcessStatus> = None;
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+        for attempt in 0..2 {
+            let mut cmd = Command::new(&parsed.executable);
+            cmd.args(&parsed.args)
+                .current_dir(&parsed.working_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            let status = ProcessStatus {
-                state: "error".to_string(),
-                strategy: Some(strategy_name),
-                engine: Some(parsed.engine),
-                pid: None,
-                error: Some(format!("Не удалось запустить процесс: {err}")),
-                started_at: None,
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    let status = ProcessStatus {
+                        state: "error".to_string(),
+                        strategy: Some(strategy_name),
+                        engine: Some(parsed.engine),
+                        pid: None,
+                        error: Some(format!("Не удалось запустить процесс: {err}")),
+                        started_at: None,
+                    };
+                    let mut guard = manager.lock().unwrap();
+                    guard.status = status.clone();
+                    return status;
+                }
             };
-            let mut guard = manager.lock().unwrap();
-            guard.status = status.clone();
-            return status;
+
+            // Сразу дренируем stdout/stderr в фоновых потоках, чтобы избежать дедлока pipe у winws2.exe.
+            let stdout_buf: PipeTailBuf = Arc::new(Mutex::new(Vec::new()));
+            let stderr_buf: PipeTailBuf = Arc::new(Mutex::new(Vec::new()));
+            if let Some(stdout) = child.stdout.take() {
+                let _ = spawn_pipe_drain(stdout, Arc::clone(&stdout_buf));
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let _ = spawn_pipe_drain(stderr, Arc::clone(&stderr_buf));
+            }
+            {
+                let mut guard = manager.lock().unwrap();
+                guard.last_stdout = Arc::clone(&stdout_buf);
+                guard.last_stderr = Arc::clone(&stderr_buf);
+                guard.last_launch_label = Some(format!("{} • {}", parsed.engine, strategy_name));
+            }
+
+            #[cfg(windows)]
+            let job = JobObject::create_kill_on_close();
+            #[cfg(windows)]
+            if let Some(ref j) = job {
+                j.assign(&child);
+            }
+            #[cfg(not(windows))]
+            let job: Option<JobObject> = None;
+
+            // Brief startup health check (~350 ms) to catch immediate argument/driver failures.
+            std::thread::sleep(Duration::from_millis(350));
+            match child.try_wait() {
+                Ok(Some(exit_status)) => {
+                    let raw = read_child_raw_output(&stderr_buf, &stdout_buf);
+                    if attempt == 0 && is_admin && is_recoverable_windivert_error(&raw) {
+                        drop(job);
+                        let _ = crate::tools::reset_windivert_driver(true);
+                        continue;
+                    }
+                    let err_text = format_child_failure(&raw, exit_status.code(), is_admin);
+                    last_status = Some(ProcessStatus {
+                        state: "error".to_string(),
+                        strategy: Some(strategy_name.clone()),
+                        engine: Some(parsed.engine.clone()),
+                        pid: None,
+                        error: Some(err_text),
+                        started_at: None,
+                    });
+                    break;
+                }
+                Ok(None) => {
+                    selected = Some((child, stdout_buf, stderr_buf, job));
+                    break;
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    last_status = Some(ProcessStatus {
+                        state: "error".to_string(),
+                        strategy: Some(strategy_name.clone()),
+                        engine: Some(parsed.engine.clone()),
+                        pid: None,
+                        error: Some(format!("Ошибка проверки состояния процесса: {err}")),
+                        started_at: None,
+                    });
+                    break;
+                }
+            }
+        }
+
+        match selected {
+            Some(ok) => ok,
+            None => {
+                let status = last_status.unwrap_or_else(|| ProcessStatus {
+                    state: "error".to_string(),
+                    strategy: Some(strategy_name),
+                    engine: Some(parsed.engine),
+                    pid: None,
+                    error: Some("Не удалось запустить процесс обхода.".to_string()),
+                    started_at: None,
+                });
+                let mut guard = manager.lock().unwrap();
+                guard.status = status.clone();
+                return status;
+            }
         }
     };
-
-    // Сразу дренируем stdout/stderr в фоновых потоках, чтобы избежать дедлока pipe у winws2.exe.
-    let stdout_buf: PipeTailBuf = Arc::new(Mutex::new(Vec::new()));
-    let stderr_buf: PipeTailBuf = Arc::new(Mutex::new(Vec::new()));
-    if let Some(stdout) = child.stdout.take() {
-        let _ = spawn_pipe_drain(stdout, Arc::clone(&stdout_buf));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        let _ = spawn_pipe_drain(stderr, Arc::clone(&stderr_buf));
-    }
-    {
-        let mut guard = manager.lock().unwrap();
-        guard.last_stdout = Arc::clone(&stdout_buf);
-        guard.last_stderr = Arc::clone(&stderr_buf);
-        guard.last_launch_label = Some(format!("{} • {}", parsed.engine, strategy_name));
-    }
-
-    #[cfg(windows)]
-    let job = JobObject::create_kill_on_close();
-    #[cfg(windows)]
-    if let Some(ref j) = job {
-        j.assign(&child);
-    }
-
-    // Brief startup health check (~350 ms) to catch immediate argument/driver failures.
-    std::thread::sleep(Duration::from_millis(350));
-    match child.try_wait() {
-        Ok(Some(exit_status)) => {
-            let err_text = read_child_failure(&stderr_buf, &stdout_buf, exit_status.code());
-            let status = ProcessStatus {
-                state: "error".to_string(),
-                strategy: Some(strategy_name),
-                engine: Some(parsed.engine),
-                pid: None,
-                error: Some(err_text),
-                started_at: None,
-            };
-            let mut guard = manager.lock().unwrap();
-            guard.status = status.clone();
-            return status;
-        }
-        Ok(None) => {}
-        Err(err) => {
-            let _ = child.kill();
-            let status = ProcessStatus {
-                state: "error".to_string(),
-                strategy: Some(strategy_name),
-                engine: Some(parsed.engine),
-                pid: None,
-                error: Some(format!("Ошибка проверки состояния процесса: {err}")),
-                started_at: None,
-            };
-            let mut guard = manager.lock().unwrap();
-            guard.status = status.clone();
-            return status;
-        }
-    }
+    let _ = &mut child;
 
     let pid = child.id();
     let child_arc = Arc::new(Mutex::new(Some(child)));
@@ -492,11 +530,91 @@ pub fn start_process(
     running_status
 }
 
-fn read_child_failure(
-    stderr_buf: &PipeTailBuf,
-    stdout_buf: &PipeTailBuf,
-    code: Option<i32>,
-) -> String {
+pub(crate) fn is_recoverable_windivert_error(raw: &str) -> bool {
+    let low = raw.to_lowercase();
+    low.contains("referenced by other objects")
+        || low.contains("fwp_e_in_use")
+        || low.contains("0x8032000a")
+        || low.contains("0x8032000e")
+        || low.contains("marked for deletion")
+        || low.contains("объект имеет ссылки")
+        || low.contains("помечена для удаления")
+}
+
+pub(crate) fn classify_child_failure(cleaned: &str, is_admin: bool) -> String {
+    let low = cleaned.to_lowercase();
+
+    if low.contains("referenced by other objects")
+        || low.contains("fwp_e_in_use")
+        || low.contains("0x8032000a")
+        || low.contains("0x8032000e")
+        || low.contains("объект имеет ссылки")
+    {
+        return format!(
+            "Драйвер WinDivert занят другим процессом или завис после прошлого запуска (FWP_E_IN_USE). \
+             Закройте сторонний обход/VPN, нажмите «Сбросить» в «Сервис» → «Диагностика» или перезагрузите ПК. \
+             Детали: {cleaned}"
+        );
+    }
+
+    if low.contains("marked for deletion")
+        || low.contains("помечена для удаления")
+        || (low.contains("windivert") && low.contains("already exists"))
+    {
+        return format!(
+            "Зависшая служба драйвера WinDivert ожидает удаления. \
+             Нажмите «Сбросить» в «Сервис» → «Диагностика» или перезагрузите ПК. Детали: {cleaned}"
+        );
+    }
+
+    if low.contains("cannot find the file")
+        || low.contains("invalid image hash")
+        || low.contains("virus")
+        || low.contains("digital signature")
+    {
+        return format!(
+            "Файл драйвера WinDivert64.sys удалён или заблокирован антивирусом / Защитником Windows. \
+             Добавьте папку Zapret UI в исключения и повторите. Детали: {cleaned}"
+        );
+    }
+
+    if low.contains("endpoint mapper") || low.contains("1753") || low.contains("bfe") {
+        return format!(
+            "Служба Base Filtering Engine (BFE) не запущена — необходима для WinDivert. \
+             Нажмите «Запустить» в «Сервис» → «Диагностика». Детали: {cleaned}"
+        );
+    }
+
+    if low.contains("access is denied") || low.contains("отказано в доступе") {
+        return if !is_admin {
+            format!(
+                "Нет доступа к драйверу WinDivert (запустите от имени администратора). Детали: {cleaned}"
+            )
+        } else {
+            format!(
+                "Доступ к драйверу WinDivert заблокирован (антивирус, античит Vanguard/FACEIT или конфликтный драйвер). \
+                 Детали: {cleaned}"
+            )
+        };
+    }
+
+    if low.contains("windivert") {
+        return if !is_admin {
+            format!(
+                "Нет доступа к драйверу WinDivert (запустите от имени администратора). Детали: {cleaned}"
+            )
+        } else {
+            format!(
+                "Ошибка драйвера WinDivert (проверьте антивирус, античит или нажмите «Сбросить» в «Сервис» → «Диагностика»). \
+                 Детали: {cleaned}"
+            )
+        };
+    }
+
+    cleaned.to_string()
+}
+
+fn read_child_raw_output(stderr_buf: &PipeTailBuf, stdout_buf: &PipeTailBuf) -> String {
     // Даём reader-потокам дочитать хвост вывода до EOF после завершения процесса.
     std::thread::sleep(Duration::from_millis(25));
 
@@ -506,23 +624,18 @@ fn read_child_failure(
     }
 
     let err_buf = crate::tools::decode_console_output(&err_bytes);
-    let cleaned = err_buf
+    err_buf
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .take(3)
         .collect::<Vec<_>>()
-        .join(" | ");
+        .join(" | ")
+}
 
+fn format_child_failure(cleaned: &str, code: Option<i32>, is_admin: bool) -> String {
     if !cleaned.is_empty() {
-        if cleaned.to_lowercase().contains("access is denied")
-            || cleaned.to_lowercase().contains("windivert")
-        {
-            return format!(
-                "Нет доступа к драйверу WinDivert (запустите от имени администратора). Детали: {cleaned}"
-            );
-        }
-        return cleaned;
+        return classify_child_failure(cleaned, is_admin);
     }
 
     match code {
@@ -531,6 +644,15 @@ fn read_child_failure(
         ),
         None => "Процесс неожиданно завершился.".to_string(),
     }
+}
+
+fn read_child_failure(
+    stderr_buf: &PipeTailBuf,
+    stdout_buf: &PipeTailBuf,
+    code: Option<i32>,
+) -> String {
+    let raw = read_child_raw_output(stderr_buf, stdout_buf);
+    format_child_failure(&raw, code, crate::admin::is_elevated())
 }
 
 #[cfg(test)]
@@ -611,5 +733,49 @@ mod tests {
         assert_eq!(format_uptime(Duration::from_secs(42)), "42с");
         assert_eq!(format_uptime(Duration::from_secs(845)), "14м 05с");
         assert_eq!(format_uptime(Duration::from_secs(8040)), "2ч 14м");
+    }
+
+    #[test]
+    fn detects_recoverable_windivert_errors() {
+        assert!(is_recoverable_windivert_error(
+            "windivert: error opening filter: The object is referenced by other objects so cannot be deleted."
+        ));
+        assert!(is_recoverable_windivert_error("FWP_E_IN_USE (0x8032000a)"));
+        assert!(is_recoverable_windivert_error("The specified service has been marked for deletion."));
+        assert!(is_recoverable_windivert_error("Служба помечена для удаления"));
+        assert!(!is_recoverable_windivert_error("Access is denied"));
+        assert!(!is_recoverable_windivert_error("Cannot find the file specified"));
+    }
+
+    #[test]
+    fn classifies_windivert_errors_accurately_with_and_without_admin() {
+        let in_use = "windivert: error opening filter: The object is referenced by other objects so cannot be deleted.";
+        let msg_in_use = classify_child_failure(in_use, true);
+        assert!(msg_in_use.contains("FWP_E_IN_USE"));
+        assert!(!msg_in_use.contains("запустите от имени администратора"));
+
+        let msg_del = classify_child_failure("WinDivert service marked for deletion", true);
+        assert!(msg_del.contains("ожидает удаления"));
+
+        let msg_av = classify_child_failure("windivert: Cannot find the file specified", true);
+        assert!(msg_av.contains("антивирусом"));
+
+        let msg_bfe = classify_child_failure("There are no more endpoints available from the endpoint mapper (1753)", true);
+        assert!(msg_bfe.contains("BFE"));
+
+        let msg_denied_admin = classify_child_failure("windivert: Access is denied", true);
+        assert!(msg_denied_admin.contains("античит"));
+        assert!(!msg_denied_admin.contains("запустите от имени администратора"));
+
+        let msg_denied_user = classify_child_failure("windivert: Access is denied", false);
+        assert!(msg_denied_user.contains("запустите от имени администратора"));
+
+        let msg_other_admin = classify_child_failure("windivert: unknown driver failure", true);
+        assert!(msg_other_admin.contains("Ошибка драйвера WinDivert"));
+
+        let msg_other_user = classify_child_failure("windivert: unknown driver failure", false);
+        assert!(msg_other_user.contains("запустите от имени администратора"));
+
+        assert_eq!(classify_child_failure("some other error", true), "some other error");
     }
 }

@@ -2,6 +2,13 @@
 
 ## Не выпущено
 
+## 0.7.1 — 2026-12-31
+- **Исправление и автосброс ошибки драйвера WinDivert (`FWP_E_IN_USE`)**:
+  - В `src/process.rs` добавлена точная классификация ошибок `WinDivert` (`classify_child_failure`): программа больше не пишет ложное «запустите от имени администратора» при уже полученных правах и различает занятый/зависший фильтр `FWP_E_IN_USE`, службу в состоянии `marked for deletion`, блокировку/удаление `WinDivert64.sys` антивирусом, остановленную службу `BFE`, блокировку античитом (Vanguard/FACEIT) и отсутствие прав.
+  - Добавлен однократный автоматический сброс зависших процессов и служб `WinDivert` (`reset_windivert_driver`) с повторным запуском обхода при ошибке `FWP_E_IN_USE` / `marked for deletion`.
+  - В «Диагностику системы» (`src/tools.rs`, `src/backend.rs`) добавлен пункт **«Драйвер WinDivert»** с кнопкой **«Сбросить»** (allowlist `reset_windivert`).
+  - В NSIS-установщик и деинсталлятор (`installer/zapret-ui.nsi`) добавлена очистка служб `WinDivert` и `WinDivert14` при обновлении поверх старой версии и удалении.
+
 ## 0.7.0 — 2026-12-28
 - **Встроенный локальный Telegram Proxy (нативный Rust, по протоколу `Flowseal/tg-ws-proxy`, MIT)**:
   - Реализованы модули `src/tg_proxy/{crypto,ws,transport,mod}.rs`: локальный MTProto-прокси (`127.0.0.1:1443`, obfuscated2 `abridged`/`intermediate`/`secure`, случайный 32-hex `secret`), пул предпрогретых WebSocket-соединений с безопасным Domain Fronting (проверка сертификата на целевой домен Telegram), балансируемый автопул Cloudflare Proxy (20 доменов с автообновлением), HTTP/2-мост для медиа (`/api`), поддержка пользовательских Cloudflare Worker и резервный Direct TCP fallback с экспоненциальным backoff.
